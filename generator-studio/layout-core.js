@@ -10,6 +10,7 @@
   const Planning=typeof require==='function'?require('./planning-rules.js'):root.PlanningRules;
   const ProgramGraph=typeof require==='function'?require('./room-program-graph.js'):root.RoomProgramGraph;
   const LearnedAnchors=typeof require==='function'?require('./learned-anchor-modes.js'):root.LearnedAnchorModes;
+  const SkeletonAnchors=typeof require==='function'?require('./skeleton-anchor-modes.js'):root.SkeletonAnchorModes;
   const JointPlanner=typeof require==='function'?require('./joint-planner.js'):root.JointPlanner;
 
   // Result constraints remain separate from generation and circulation preferences.
@@ -706,7 +707,7 @@
       const network=()=>{
         return publicNetwork(grid,map,nx,width,root);
       };
-      const absorbUnused=()=>{
+      const absorbUnused=(allowPrivate=false)=>{
       // Absorb unused land into actual rooms. Unroutable pockets are never renamed corridors.
       for(let pass=0;pass<nx+ny;pass++) {
         let changed=false;
@@ -749,10 +750,27 @@
             if(!canAbsorb(room,block.length))continue;
             for(const i of block)map[i]=room.id;
             const shape=classifySpaceShape(map,nx,room.id);
-            if(room.key==='living-1'?shape==='rectangle':['rectangle','L'].includes(shape)||candidate.publicShapePolicy==='activity-verified'&&!hasRoomHole(map,nx,room.id)) {
+            if((room.key==='living-1'||room.key==='entry')?shape==='rectangle':['rectangle','L'].includes(shape)||candidate.publicShapePolicy==='activity-verified'&&!hasRoomHole(map,nx,room.id)) {
               for(const i of block)grid[i]=room.label;changed=true;break;
             }
             for(const i of block)map[i]=-1;
+          }
+          if(allowPrivate&&block.every(i=>map[i]<0)){
+            const privRecipients=rooms.filter(s=>!OPEN_LABELS.includes(s.label)&&s.label!==ID['楼梯间']);
+            privRecipients.sort((a,b)=>marginal(a)-marginal(b));
+            for(const room of privRecipients){
+              if(!block.some(i=>neighbors(i,nx,ny,1).some(j=>map[j]===room.id)))continue;
+              if(!canAbsorb(room,block.length))continue;
+              for(const i of block)map[i]=room.id;
+              if(classifySpaceShape(map,nx,room.id)==='rectangle'){
+                const rxs=Array.from(map).flatMap((v,idx)=>v===room.id?[idx%nx]:[]),rys=Array.from(map).flatMap((v,idx)=>v===room.id?[Math.floor(idx/nx)]:[]);
+                const rw=Math.max(...rxs)-Math.min(...rxs)+1,rh=Math.max(...rys)-Math.min(...rys)+1;
+                if((room.label!==ID['卧室']||Math.max(rw,rh)/Math.min(rw,rh)<=BEDROOM_RULES.maxAspect+1e-8)&&Functional.fits(room,rw,rh)){
+                  for(const i of block)grid[i]=room.label;changed=true;break;
+                }
+              }
+              for(const i of block)map[i]=-1;
+            }
           }
           // A real shared hall must have continuous width and connect distinct
           // spaces. Isolated leftover pockets still cannot be renamed corridors.
@@ -768,7 +786,7 @@
         if(!changed)break;
       }
       };
-      absorbUnused();
+      absorbUnused(false);
       const targets=[...new Set([0,...map])].filter(sid=>sid>=0&&spaces[sid].label!==ID['阳台']&&map.includes(sid));
       const evidence={floor:f,publicAdjustedBeforeRouting:true,repairs:[]};candidate.routingEvidence.push(evidence);
       for(const sid of targets) {
@@ -809,7 +827,7 @@
         const added=claimed.reduce((s,n)=>s+n,0)-before;
         if(added)evidence.repairs.push({target:spaces[sid].key,addedArea:added*.09,reason:'not-accessible-from-width-checked-public-network'});
       }
-      absorbUnused();
+      absorbUnused(true);
       if(Array.from(map).some((sid,i)=>sid<0&&!claimed[i]))return false;
       let number=0;
       for(let i=0;i<map.length;i++)if(claimed[i]&&map[i]<0) {
@@ -1114,8 +1132,12 @@
     if(stairW>nx||stairH>ny)return null;
     return {stairX,stairY,stairW,stairH,entryX,entryY,entryW,entryH,stairEvidence:{revision:profile.revision,sourceSha256:profile.sourceSha256,trainingCaseCount:profile.trainingCaseCount,sourceCase:sample.case,templateMm:[stairW*300,stairH*300],sampleMode:sample.mode}};
   }
-  function freePartitionCandidate(nx,ny,seed,index,program,corridorWidth,neuralPrior=null,influence=0,anchorMode=null,diagnostics=null,anchorOverride=null,refine=true,topologyPrior=null){
-    if(refine&&!anchorOverride&&index%12===0&&program.some(r=>r.circulationRevision===Traffic.REVISION)){
+  function freePartitionCandidate(nx,ny,seed,index,program,corridorWidth,neuralPrior=null,influence=0,anchorMode=null,diagnostics=null,anchorOverride=null,refine=true,topologyPrior=null,skeletonMode=null){
+    if(refine&&(!anchorOverride||skeletonMode)&&index%12===0&&program.some(r=>r.circulationRevision===Traffic.REVISION)){
+      if(skeletonMode){
+        const skelDemand=demandJointCandidate(nx,ny,seed,index,program,corridorWidth,anchorMode,diagnostics,skeletonMode,topologyPrior);
+        if(skelDemand)return skelDemand;
+      }
       const topology=interiorTopologyCandidate(nx,ny,seed,index,program,corridorWidth,anchorMode);
       if(topology)return topology;
       const dimensions=boundedTopologyDimensions(nx,ny,program,corridorWidth);
@@ -1132,7 +1154,7 @@
         const compact=compactSpineCandidate(nx,ny,seed,index,program,corridorWidth,anchorMode);
         if(compact)return compact;
       }
-      const demand=demandJointCandidate(nx,ny,seed,index,program,corridorWidth,anchorMode,diagnostics);
+      const demand=demandJointCandidate(nx,ny,seed,index,program,corridorWidth,anchorMode,diagnostics,skeletonMode,topologyPrior);
       if(demand)return demand;
     }
     const args=[nx,ny,seed,index,program,corridorWidth,neuralPrior,influence,anchorMode,diagnostics,anchorOverride,refine,0,null,false,topologyPrior];
@@ -1144,22 +1166,46 @@
   }
 
   const topologyDimensionCache=new Map();
-  function demandJointCandidate(nx,ny,seed,index,program,corridorWidth,anchorMode,diagnostics){
+  function demandJointCandidate(nx,ny,seed,index,program,corridorWidth,anchorMode,diagnostics,skeletonMode=null,topologyPrior=null){
     const q=Math.round(corridorWidth/.3),key=JSON.stringify(['demand',nx,ny,q,program]);
     const profile=typeof require==='function'?require('./stair-prior.json'):root.StairPriorProfile;
     let plans=topologyDimensionCache.get(key);
     if(!plans){plans=JointPlanner.plan(program,nx,ny,q,profile);if(topologyDimensionCache.size>=8)topologyDimensionCache.delete(topologyDimensionCache.keys().next().value);topologyDimensionCache.set(key,plans);}
-    for(let trial=0;trial<Math.min(8,plans.length);trial++){
-      const plan=plans[(((seed+Math.floor(index/12))>>>0)+trial)%plans.length],{left,sh,spine,right,source}=plan.spec;
+    const variants=[];
+    const flips=skeletonMode?[[false,false],[true,false],[false,true],[true,true]]:[[false,false]];
+    for(const plan of plans){
+      const entryRect=plan.floors[0].find(r=>r.room.key==='entry');
+      if(!entryRect)continue;
+      const {left,sh}=plan.spec;
+      for(const [fx,fy] of flips){
+        const tx=(x,w)=>fx?nx-x-w:x, ty=(y,h)=>fy?ny-y-h:y;
+        const sx=tx(0,left),sy=ty(ny-sh,sh),ex=tx(entryRect.x,entryRect.w),ey=ty(entryRect.y,entryRect.h);
+        let skelDist=0;
+        if(skeletonMode?.medians){
+          const m=skeletonMode.medians;
+          const ecx=(ex+entryRect.w/2)/nx,ecy=(ey+entryRect.h/2)/ny,scx=(sx+left/2)/nx,scy=(sy+sh/2)/ny;
+          const touches=(ex===sx+left||sx===ex+entryRect.w)&&Math.min(ey+entryRect.h,sy+sh)>Math.max(ey,sy)||(ey===sy+sh||sy===ey+entryRect.h)&&Math.min(ex+entryRect.w,sx+left)>Math.max(ex,sx);
+          skelDist=Math.abs(ecx-m.ecx)+Math.abs(ecy-m.ecy)+Math.abs(scx-m.scx)+Math.abs(scy-m.scy)+((skeletonMode.touchStairRate>0.5)!==touches?0.4:0);
+        }
+        variants.push({plan,fx,fy,skelDist});
+      }
+    }
+    if(skeletonMode)variants.sort((a,b)=>a.skelDist-b.skelDist||a.plan.score-b.plan.score);
+    for(let trial=0;trial<Math.min(12,variants.length);trial++){
+      const pick=skeletonMode?variants[(trial+Math.floor(index/12))%Math.min(6,variants.length)]:variants[(((seed+Math.floor(index/12))>>>0)+trial)%variants.length];
+      const {plan,fx,fy}=pick,{left,sh,spine,right,source}=plan.spec;
+      const tx=(x,w)=>fx?nx-x-w:x, ty=(y,h)=>fy?ny-y-h:y;
       const spaces=[{id:0,key:'stairs',label:7}],owners=[new Int32Array(nx*ny).fill(-1),new Int32Array(nx*ny).fill(-1)],floors=[new Int16Array(nx*ny).fill(-1),new Int16Array(nx*ny).fill(-1)];
-      const put=(f,room,x,y,w,h)=>{let s=spaces.find(s=>s.key===room.key);if(!s){s={...room,id:spaces.length};spaces.push(s);}for(let yy=y;yy<y+h;yy++)for(let xx=x;xx<x+w;xx++){const i=yy*nx+xx;owners[f][i]=s.id;floors[f][i]=s.label;}};
+      const put=(f,room,x,y,w,h)=>{let s=spaces.find(s=>s.key===room.key);if(!s){s={...room,id:spaces.length};spaces.push(s);}const px=tx(x,w),py=ty(y,h);for(let yy=py;yy<py+h;yy++)for(let xx=px;xx<px+w;xx++){const i=yy*nx+xx;owners[f][i]=s.id;floors[f][i]=s.label;}};
       for(let f=0;f<2;f++){
         for(const r of plan.floors[f])put(f,r.room,r.x,r.y,r.w,r.h);
         put(f,spaces[0],0,ny-sh,left,sh);
         if(f)put(f,{key:'1:stair-landing',label:6,floor:1,generated:true},0,ny-sh-q,left,q);
       }
-      const entry=plan.floors[0].find(r=>r.room.key==='entry');if(!entry||owners.some(g=>g.some(id=>id<0)))continue;
-      const candidate={nx,ny,spaces,owners,floors,corridorWidth,anchorMode,publicShapePolicy:'rect-or-L',daylightPolicy:BedroomDaylight.RULES.revision,mealPolicy:MealGeometry.RULES.revision,organizationPolicy:'activity-protected-v5',geometry:{strategy:'demand-joint-bands',planningRevision:'demand-joint-v1',stairX:0,stairY:ny-sh,stairW:left,stairH:sh,entryX:entry.x,entryY:entry.y,entryW:entry.w,entryH:entry.h,freeAnchors:true,publicHub:plan.main[0],publicHubs:[plan.main[0]],functionalRevision:Functional.REVISION,stairEvidence:{revision:'stair-joint-v1',sourceCase:source.case,sourceSha256:profile.sourceSha256,templateMm:[left*300,sh*300]},functionalStages:[]},routingEvidence:[0,1].map(floor=>({floor,repairs:[],method:'demand-program-joint-bands'}))};
+      const entryRaw=plan.floors[0].find(r=>r.room.key==='entry');if(!entryRaw||owners.some(g=>g.some(id=>id<0)))continue;
+      const stairX=tx(0,left),stairY=ty(ny-sh,sh),entryX=tx(entryRaw.x,entryRaw.w),entryY=ty(entryRaw.y,entryRaw.h);
+      const stairEvidence=skeletonMode?{revision:'skeleton_anchor_modes_v1',mode:skeletonMode.id,title:skeletonMode.title,entryDir:fy?'N':'S',sourceCase:source.case,templateMm:[left*300,sh*300]}:{revision:'stair-joint-v1',sourceCase:source.case,sourceSha256:profile.sourceSha256,templateMm:[left*300,sh*300]};
+      const candidate={nx,ny,spaces,owners,floors,corridorWidth,anchorMode,publicShapePolicy:'rect-or-L',daylightPolicy:BedroomDaylight.RULES.revision,mealPolicy:MealGeometry.RULES.revision,organizationPolicy:'activity-protected-v5',geometry:{strategy:'demand-joint-bands',planningRevision:'demand-joint-v1',stairX,stairY,stairW:left,stairH:sh,entryX,entryY,entryW:entryRaw.w,entryH:entryRaw.h,freeAnchors:true,publicHub:plan.main[0],publicHubs:[plan.main[0]],functionalRevision:Functional.REVISION,stairEvidence,functionalStages:[]},routingEvidence:[0,1].map(floor=>({floor,repairs:[],method:'demand-program-joint-bands'}))};
       if(diagnostics)diagnostics.demandJointTrials=(diagnostics.demandJointTrials||0)+1;
       const check=validateProgram(candidate,program);
       if(!roomConnectivity(candidate)||!check.accepted||!validateAnchors(candidate).accepted)continue;
@@ -1491,7 +1537,7 @@
       const profile=typeof require==='function'?require('./meal-prior.json'):root.MealPriorProfile;
       if(!profile?.observations?.length)throw Error('缺少餐厨联合统计');
       const kitchen=program.find(s=>s.key==='kitchen'),dining=program.find(s=>s.key==='dining');
-      const available=leaves(tree),free=rect=>rect.x>=0&&rect.y>=0&&rect.x+rect.w<=nx&&rect.y+rect.h<=ny&&!available.some(n=>n.room&&n.x<rect.x+rect.w&&n.x+n.w>rect.x&&n.y<rect.y+rect.h&&n.y+n.h>rect.y);
+      const available=leaves(tree),free=rect=>rect.x>=0&&rect.y>=0&&rect.x+rect.w<=nx&&rect.y+rect.h<=ny&&!available.some(n=>(n.room||n.virtualSpine)&&n.x<rect.x+rect.w&&n.x+n.w>rect.x&&n.y<rect.y+rect.h&&n.y+n.h>rect.y);
       const touches=(a,b)=>((a.x+a.w===b.x||b.x+b.w===a.x)&&a.y<b.y+b.h&&a.y+a.h>b.y)||((a.y+a.h===b.y||b.y+b.h===a.y)&&a.x<b.x+b.w&&a.x+a.w>b.x);
       const pool=profile.observations.map(o=>({o,d:Math.abs(Math.log(nx*ny/(o.house[0]*o.house[1])))+Math.abs(Math.log((nx/ny)/(o.house[0]/o.house[1])))})).sort((a,b)=>a.d-b.d).slice(0,40);
       const choices=[];
@@ -1552,6 +1598,31 @@
         if(!landingRect)return null;
       }
       const rooms=program.filter(room=>room.floor===f),open=rooms.find(room=>room.key===(f===0?hubKey:'multi'));
+      // Spine-First BSP: carve a 1.2m (4-cell) unobstructed virtual circulation spine from entry / stair-landing
+      // so rooms placed on both sides can always be reached by routeAndFill without being trapped.
+      const spineW=Math.round(corridorWidth/.3);
+      const origin=f===0&&anchorMode?{x:entryX,y:entryY,w:entryW,h:entryH}:(landingRect||{x:stairX,y:stairY,w:stairW,h:stairH});
+      const adjLeaves=leaves(root).filter(n=>!n.room&&!n.virtualSpine&&((n.w>=spineW&&n.h>=spineW+8)||(n.h>=spineW&&n.w>=spineW+8))&&(
+        ((n.x===origin.x+origin.w||origin.x===n.x+n.w)&&Math.min(n.y+n.h,origin.y+origin.h)>Math.max(n.y,origin.y))||
+        ((n.y===origin.y+origin.h||origin.y===n.y+n.h)&&Math.min(n.x+n.w,origin.x+origin.w)>Math.max(n.x,origin.x))
+      ));
+      adjLeaves.sort((a,b)=>(b.w*b.h)-(a.w*a.h));
+      if(adjLeaves.length){
+        const leaf=adjLeaves[0];
+        const canX=leaf.w>=spineW+8,canY=leaf.h>=spineW+8;
+        const axis=canX&&canY?(r()<.5?'x':'y'):canX?'x':'y';
+        if(axis==='x'){
+          const nearOrigin=Math.abs(origin.x+origin.w/2-(leaf.x+spineW/2))<Math.abs(origin.x+origin.w/2-(leaf.x+leaf.w-spineW/2));
+          const cut=nearOrigin?spineW:leaf.w-spineW;
+          const parts=divide(leaf,'x',cut);
+          parts[nearOrigin?0:1].virtualSpine=true;
+        }else{
+          const nearOrigin=Math.abs(origin.y+origin.h/2-(leaf.y+spineW/2))<Math.abs(origin.y+origin.h/2-(leaf.y+leaf.h-spineW/2));
+          const cut=nearOrigin?spineW:leaf.h-spineW;
+          const parts=divide(leaf,'y',cut);
+          parts[nearOrigin?0:1].virtualSpine=true;
+        }
+      }
       // Keep the additional upper living room intact before flexible public fill.
       // Otherwise it can acquire disconnected bands while competing with multi.
       const upperLiving=f===1?rooms.find(room=>room.key==='living-1'):null;
@@ -1573,8 +1644,9 @@
         options.sort((a,b)=>a.score-b.score);const chosen=options[0];
         if(!chosen||!reserve(root,chosen.x,chosen.y,chosen.w,chosen.h,upperLiving))return null;
       }
-      if(f===0&&hubKey==='dining'&&!reserveMeals(root,true))return null;
-      if(f===0&&hubKey!=='dining'){
+      const deferServants=index%2===1;
+      if(!deferServants&&f===0&&hubKey==='dining'&&!reserveMeals(root,true))return null;
+      if(!deferServants&&f===0&&hubKey!=='dining'){
         const landingAfter=landingRect?.y===stairY+stairH?landingDepth:0,landingBefore=landingRect&&landingRect.y+landingRect.h===stairY?landingDepth:0;
         const minH=Math.ceil(open.minArea/(stairW*.09)),after=ny-stairY-stairH-landingAfter,before=stairY-(f===0&&anchorMode&&entryX<stairX+stairW&&entryX+entryW>stairX?entryY+entryH:0)-landingBefore;
         const below=after>=minH&&(after>=before||before<minH)&&!(f===0&&anchorMode==='hall'&&before>=minH),available=below?after:before;
@@ -1594,8 +1666,8 @@
         }
         if(!placed&&(available<minH||!reserve(root,stairX,below?stairY+stairH+landingAfter:stairY-openH-landingBefore,stairW,openH,open)))return null;
       }
-      if(f===0&&hubKey!=='dining'&&!reserveMeals(root,false))return null;
-      if(f===0&&hubKey==='dining'&&protectLiving){
+      if(!deferServants&&f===0&&hubKey!=='dining'&&!reserveMeals(root,false))return null;
+      if(!deferServants&&f===0&&hubKey==='dining'&&protectLiving){
         const living=rooms.find(room=>room.key==='living'),nodes=leaves(root),diningNodes=nodes.filter(n=>n.room?.key==='dining'),options=[];
         for(let w=Math.ceil(living.minWidth/.3);w<=Math.min(nx,20);w++){
           const h=Math.max(Math.ceil(living.minWidth/.3),Math.ceil(living.targetArea/(w*.09)));
@@ -1610,7 +1682,7 @@
         if(!best||!reserve(root,best.x,best.y,best.w,best.h,living))return null;
       }
       // Reserve a compact service room beside its kitchen before it becomes a leftover.
-      if(f===0&&index%3!==2){
+      if(!deferServants&&f===0&&index%3!==2){
         const utility=rooms.find(room=>room.label===8&&room.functionalRevision===Functional.REVISION&&room.functionalRole!=='entry-storage');
         if(utility){
           const nodes=leaves(root),kitchens=nodes.filter(n=>n.room?.label===3),choices=[];
@@ -1631,7 +1703,7 @@
       const balcony=rooms.find(room=>room.label===ID['阳台']);
       // Pairing is an optional placement aid, with a variable host. Other balconies
       // are placed independently; the final access check chooses their actual host.
-      const reserved=room=>leaves(root).some(n=>n.room?.key===room.key)||(f===0&&room===open)||(f===0&&anchorMode==='public'&&!freeAnchors&&hubs.includes(room));
+      const reserved=room=>leaves(root).some(n=>n.room?.key===room.key)||(f===0&&anchorMode==='public'&&!freeAnchors&&hubs.includes(room));
       const hosts=rooms.filter(room=>!reserved(room)&&[ID['客厅'],ID['餐厅'],ID['卧室']].includes(room.label));
       const primary=balcony&&hosts.length&&r()<.7?hosts[Math.floor(r()*hosts.length)]:null;
       const reservedArea=leaves(root).filter(n=>n.room).reduce((sum,n)=>sum+n.w*n.h*.09,0);
@@ -1640,19 +1712,20 @@
       const pair=primary?{key:'pair',targetArea:primary.targetArea+balcony.targetArea,minArea:primary.minArea+balcony.minArea,minWidth:primary.minWidth}:null;
       const pending=[...(pair?[pair]:[]),...rooms.filter(room=>!reserved(room)&&(!pair||![primary,balcony].includes(room))&&!(anchorMode&&f===0&&room.key==='entry'))];
       for(let i=pending.length-1;i>0;i--){const j=Math.floor(r()*(i+1));[pending[i],pending[j]]=[pending[j],pending[i]];}
-      // Allocate scarce exterior positions before service rooms and the flexible hub.
-      if(f===1||protectLiving||rooms.some(room=>room.label===ID['卧室']))pending.sort((a,b)=>{
+      // Kahn Served-First: allocate bedrooms and served public rooms before compact servant rooms.
+      pending.sort((a,b)=>{
         const priority=room=>{
           if(room.label===ID['卧室']||room.key==='pair')return 0;
-          if(!protectLiving)return room===open?2:1;
-          if([ID['客厅'],ID['餐厅'],ID['厨房'],ID['多功能室']].includes(room.label))return 1;
-          return [ID['卫生间'],ID['家政空间']].includes(room.label)?2:3;
+          if([ID['客厅'],ID['餐厅'],ID['多功能室']].includes(room.label))return room===open?1.5:1;
+          if([ID['厨房'],ID['卫生间'],ID['家政空间']].includes(room.label))return 2;
+          return 3;
         };
         return priority(a)-priority(b);
       });
       // Allocate a room at a corner of any unassigned leaf; split directions and leaf choices vary.
       for(const room of pending) {
-        const choices=leaves(root).filter(node=>!node.room&&fits(node,room));
+        let choices=leaves(root).filter(node=>!node.room&&!node.virtualSpine&&fits(node,room));
+        if(!choices.length)choices=leaves(root).filter(node=>!node.room&&fits(node,room));
         for(let i=choices.length-1;i>0;i--){const j=Math.floor(r()*(i+1));[choices[i],choices[j]]=[choices[j],choices[i]];}
         let placed=false,frontageBlocked=false,frontageCandidate=false;
         const prior=neuralPrior?.[room.key==='pair'?primary.key:room.key];
@@ -1672,15 +1745,28 @@
           }
           return score;
         };
-        if((prior||topologyPrior) && r()<Math.max(influence,topologyPrior?0.7:0))choices.sort((a,b)=>(topoCost(a)+energy(a.x+a.w/2,a.y+a.h/2))-(topoCost(b)+energy(b.x+b.w/2,b.y+b.h/2)));
+        const isServant=[ID['厨房'],ID['卫生间'],ID['家政空间']].includes(room.label);
+        const isServed=[ID['卧室'],ID['客厅'],ID['餐厅'],ID['多功能室']].includes(room.label)||room.key==='pair';
+        const solarCost=(x,y,w,h)=>isServed?(y===0?-3:0):isServant?(y===0?3:y+h===ny?-2:0):0;
+        if((prior||topologyPrior||isServed||isServant) && r()<Math.max(influence,topologyPrior?0.7:0.6))choices.sort((a,b)=>(topoCost(a)+solarCost(a.x,a.y,a.w,a.h)+energy(a.x+a.w/2,a.y+a.h/2))-(topoCost(b)+solarCost(b.x,b.y,b.w,b.h)+energy(b.x+b.w/2,b.y+b.h/2)));
         for(const node of choices) {
-          const min=Math.ceil(room.minWidth/.3-1e-9),publicMin=Math.ceil(open.minWidth/.3-1e-9);
-          const area=Math.max(room.minArea,room.targetArea*scale*(.85+r()*.25))/.09;
-          const w=Math.min(node.w,Math.max(min,Math.round(Math.sqrt(area)*(.75+r()*.55))));
-          const h=Math.min(node.h,Math.max(min,Math.ceil(area/w)));
-          if(room.label===ID['卧室']&&Math.max(w,h)/Math.min(w,h)>BEDROOM_RULES.maxAspect+1e-8)continue;
-          if(!Functional.fits(room,w,h))continue;
-          if(w*h*.09+1e-8<room.minArea || (node.w-w>0&&node.w-w<publicMin)||(node.h-h>0&&node.h-h<publicMin))continue;
+          const min=Math.ceil(room.minWidth/.3-1e-9),minRem=5;
+          const area=Math.max(room.minArea,room.targetArea*scale*(.92+r()*.18))/.09;
+          const rw=Math.min(node.w,Math.max(min,Math.round(Math.sqrt(area)*(.75+r()*.55))));
+          const rh=Math.min(node.h,Math.max(min,Math.ceil(area/rw)));
+          const dims=[[rw,rh],[rh,rw],[node.w,Math.min(node.h,Math.max(min,Math.ceil(area/node.w)))],[Math.min(node.w,Math.max(min,Math.ceil(area/node.h))),node.h]];
+          let chosenRect=null;
+          for(let [w,h] of dims){
+            if(w>node.w||h>node.h||w<min||h<min)continue;
+            if(node.w-w>0&&node.w-w<minRem)w=node.w;
+            if(node.h-h>0&&node.h-h<minRem)h=node.h;
+            if(room.label===ID['卧室']&&Math.max(w,h)/Math.min(w,h)>BEDROOM_RULES.maxAspect+1e-8)continue;
+            if(!Functional.fits(room,w,h))continue;
+            if(w*h*.09+1e-8<room.minArea)continue;
+            chosenRect={w,h};break;
+          }
+          if(!chosenRect)continue;
+          const {w,h}=chosenRect;
           let xHigh=r()<.5,yHigh=r()<.5;
           if(prior && r()<influence) {
             const corners=[[false,false],[true,false],[false,true],[true,true]];
@@ -1701,8 +1787,16 @@
               const distance=targets.length?Math.min(...targets.map(n=>Math.max(0,n.x-x-w,x-n.x-n.w)+Math.max(0,n.y-y-h,y-n.y-n.h))):0;
               return distance+(prior?influence*energy(x+w/2,y+h/2)*.15:0);
             };
-            if(room.functionalRevision&&[5,8].includes(room.label))corners.sort((a,b)=>servicePosition(a)-servicePosition(b));
-            else if(prior&&r()<influence)corners.sort((a,b)=>energy(node.x+(a[0]?node.w-w:0)+w/2,node.y+(a[1]?node.h-h:0)+h/2)-energy(node.x+(b[0]?node.w-w:0)+w/2,node.y+(b[1]?node.h-h:0)+h/2));
+            if(room.functionalRevision&&[5,8].includes(room.label))corners.sort((a,b)=>{
+              const ax=node.x+(a[0]?node.w-w:0),ay=node.y+(a[1]?node.h-h:0);
+              const bx=node.x+(b[0]?node.w-w:0),by=node.y+(b[1]?node.h-h:0);
+              return (servicePosition(a)+solarCost(ax,ay,w,h))-(servicePosition(b)+solarCost(bx,by,w,h));
+            });
+            else corners.sort((a,b)=>{
+              const ax=node.x+(a[0]?node.w-w:0),ay=node.y+(a[1]?node.h-h:0);
+              const bx=node.x+(b[0]?node.w-w:0),by=node.y+(b[1]?node.h-h:0);
+              return (solarCost(ax,ay,w,h)+(prior&&r()<influence?energy(ax+w/2,ay+h/2):0))-(solarCost(bx,by,w,h)+(prior&&r()<influence?energy(bx+w/2,by+h/2):0));
+            });
             [xHigh,yHigh]=corners[0];
           }
           const xFirst=r()<.5;
@@ -1834,14 +1928,16 @@
     const hub=geometry?.publicHub||'dining';
     const entry=sid('entry'),stairs=sid('stairs'),via=sid(hub);
     const touching=(a,b)=>a!==undefined&&b!==undefined&&Array.from(map).some((s,i)=>s===a&&neighbors(i,nx,map.length/nx,1).some(j=>map[j]===b));
-    const entrance=geometry?.stairEvidence?map.includes(entry):Array.from(map.slice(0,nx)).some(s=>s===entry);
+    const ny=map.length/nx;
+    const entryOnBoundary=entry!==undefined&&Array.from(map).some((s,i)=>s===entry&&(i%nx===0||i%nx===nx-1||Math.floor(i/nx)===0||Math.floor(i/nx)===ny-1));
+    const entrance=mode?.startsWith('skeleton-')?entryOnBoundary:geometry?.stairEvidence?map.includes(entry):Array.from(map.slice(0,nx)).some(s=>s===entry);
     const hubs=candidate.geometry?.publicHubs||candidate.generation?.geometry?.publicHubs||[hub];
     const chain=mode==='near'||mode==='hall'?['entry','stairs']:['entry',...hubs,'stairs'];
-    let connected=chain.slice(1).every((key,i)=>touching(sid(chain[i]),sid(key)));
+    let connected=mode?.startsWith('skeleton-')?(map.includes(stairs)&&map.includes(entry)):chain.slice(1).every((key,i)=>touching(sid(chain[i]),sid(key)));
     const direct=touching(entry,stairs);
     const xRange=id=>{const cells=Array.from(map).flatMap((owner,i)=>owner===id?[i%nx]:[]);return [Math.min(...cells),Math.max(...cells)+1];};
     const [ex0,ex1]=xRange(entry),[sx0,sx1]=xRange(stairs),xOverlap=ex0<sx1&&ex1>sx0;
-    if(geometry?.freeAnchors)connected=(mode==='near'?direct:!direct)&&map.includes(stairs)&&(mode!=='hall'||!xOverlap)&&(mode!=='public'||xOverlap);
+    if(geometry?.freeAnchors&&!mode?.startsWith('skeleton-'))connected=(mode==='near'?direct:!direct)&&map.includes(stairs)&&(mode!=='hall'||!xOverlap)&&(mode!=='public'||xOverlap);
     // A sampled relation is a preference. Boundary balancing may improve it;
     // actual doors and per-floor reachability remain the acceptance gates.
     if(geometry?.stairEvidence)connected=map.includes(stairs)&&map.includes(entry);
@@ -1928,20 +2024,36 @@
       for(const e of m.connections){const labels=[m.spaces[e.a].label,m.spaces[e.b].label].sort((a,b)=>a-b),key=`${e.floor}:${labels.join(':')}`;edges.set(key,(edges.get(key)||0)+1);}
       return [...edges].sort().map(([key,n])=>`${key}:${n}`).join('|');
     };
-    const different=(a,b)=>a.anchorValidation.relation!==b.anchorValidation.relation||
-      (a.generation.corridorFraction>0)!==(b.generation.corridorFraction>0)||signature(a)!==signature(b);
+    const anchorSig=m=>{
+      const g=m.generation?.geometry;
+      return g?`${g.stairX}:${g.stairY}:${g.entryX}:${g.entryY}`:'';
+    };
+    const sameGrid=(a,b)=>a.floorSpaces.every((g,f)=>g.length===b.floorSpaces[f].length&&g.every((v,i)=>a.spaces[v]?.label===b.spaces[b.floorSpaces[f][i]]?.label));
+    const hasSkeleton=eligible.some(m=>m.anchorValidation?.mode?.startsWith('skeleton-'));
+    const different=(a,b)=>!sameGrid(a,b)&&(
+      a.anchorValidation.relation!==b.anchorValidation.relation||
+      (a.generation.corridorFraction>0)!==(b.generation.corridorFraction>0)||
+      signature(a)!==signature(b)||
+      (hasSkeleton&&(anchorSig(a)!==anchorSig(b)||a.anchorValidation.mode!==b.anchorValidation.mode))
+    );
     const selected=[eligible[0]];
-    // First preserve real entrance/stair relations, then meaningful circulation alternatives.
+    // First preserve real entrance/stair relations, then distinct skeleton/anchor configurations and circulation alternatives.
     for(const relation of [...new Set(eligible.map(m=>m.anchorValidation.relation))]){
-      const model=eligible.find(m=>m.anchorValidation.relation===relation);
-      if(selected.length<limit&&!selected.includes(model))selected.push(model);
+      const model=eligible.find(m=>m.anchorValidation.relation===relation&&!selected.some(s=>sameGrid(s,m)));
+      if(model&&selected.length<limit&&!selected.includes(model))selected.push(model);
+    }
+    if(hasSkeleton){
+      for(const mode of [...new Set(eligible.map(m=>m.anchorValidation.mode))]){
+        const model=eligible.find(m=>m.anchorValidation.mode===mode&&selected.every(s=>!sameGrid(s,m)&&anchorSig(s)!==anchorSig(m)));
+        if(model&&selected.length<limit&&!selected.includes(model))selected.push(model);
+      }
     }
     for(const model of eligible)if(selected.length<limit&&!selected.includes(model)&&selected.every(m=>different(m,model)))selected.push(model);
     return selected.sort((a,b)=>a.generation.score-b.generation.score);
   }
 
-  function buildLayout({ length, width, seed, plan = null, roomProgram = null, searchMode = 'classic', corridorWidth = 1.2, neuralPrior=null, influence=0, candidateBudget=null, anchorMode=null, onCandidateProgress=null, onFirstLayout=null, learnedMode=null, roomGraph=null, graphFeedback=false, topologyPrior=null }) {
-    if(anchorMode!==null&&(!['near','hall','public'].includes(anchorMode)&&anchorMode!==learnedMode?.id||searchMode!=='free'))throw new Error('入口—楼梯模式须用于自由分割，支持 near、hall、public。');
+  function buildLayout({ length, width, seed, plan = null, roomProgram = null, searchMode = 'classic', corridorWidth = 1.2, neuralPrior=null, influence=0, candidateBudget=null, anchorMode=null, onCandidateProgress=null, onFirstLayout=null, learnedMode=null, skeletonMode=null, roomGraph=null, graphFeedback=false, topologyPrior=null }) {
+    if(anchorMode!==null&&(!['near','hall','public'].includes(anchorMode)&&anchorMode!==learnedMode?.id&&anchorMode!==skeletonMode?.id||searchMode!=='free'))throw new Error('入口—楼梯模式须用于自由分割，支持 near、hall、public 或学习/骨架模式。');
     if (![length, width].every(n => Number.isSafeInteger(n) && n > 0 && n % RULES.cell === 0)) {
       throw new Error('长度和宽度须为300 mm的正整数倍。');
     }
@@ -2008,10 +2120,12 @@
     for (let index = 0; index < budget; index++) {
       if(index%100===0)onCandidateProgress?.(index,budget);
       const effectivePrior=feedback?feedback.forCandidate(index):neuralPrior;
-      const sampled=learnedMode&&LearnedAnchors.sample(nx,ny,rng((seed+Math.imul(index+1,0x85EBCA6B))>>>0),learnedMode,roomProgram.find(r=>r.key==='entry'));
-      if(learnedMode)diagnostics.learnedAnchors[sampled?'proposed':'unavailable']++;
+      const activeSampler=skeletonMode?SkeletonAnchors:learnedMode?LearnedAnchors:null;
+      const activeModeObj=skeletonMode||learnedMode;
+      const sampled=activeSampler&&activeSampler.sample(nx,ny,rng((seed+Math.imul(index+1,0x85EBCA6B))>>>0),activeModeObj,roomProgram.find(r=>r.key==='entry'));
+      if(activeSampler)diagnostics.learnedAnchors=(diagnostics.learnedAnchors||{proposed:0,unavailable:0}),diagnostics.learnedAnchors[sampled?'proposed':'unavailable']++;
       const candidate = searchMode==='free'?
-        (!learnedMode||sampled?freePartitionCandidate(nx,ny,seed,index,roomProgram,corridorWidth,effectivePrior,influence,anchorMode,diagnostics,sampled?{learned:sampled}:null,true,topologyPrior):null):
+        (!activeSampler||sampled?freePartitionCandidate(nx,ny,seed,index,roomProgram,corridorWidth,effectivePrior,influence,anchorMode,diagnostics,sampled?{learned:sampled}:null,true,topologyPrior,skeletonMode):null):
         roomProgram?programCandidate(nx,ny,seed,plan,index,roomProgram):partitionCandidate(nx, ny, seed, plan, index);
       if(!candidate){diagnostics.rejectionChecks.partition++;continue;}
       if(roomProgram?.some(r=>r.circulationRevision===Traffic.REVISION)&&!Traffic.evaluate(candidate,roomProgram).accepted){diagnostics.rejectionChecks.traffic=(diagnostics.rejectionChecks.traffic||0)+1;continue;}
@@ -2027,7 +2141,22 @@
       }
       if (result) { result.quality.neuralEnergy=neuralEnergy(candidate,neuralPrior);
         result.quality.topologyEnergy=topologyPrior?topologyEnergy(candidate,topologyPrior):0;
-        result.quality.score+=influence*50*result.quality.neuralEnergy+(topologyPrior?45*result.quality.topologyEnergy:0);
+        let livingPenalty=0,livingArea=0;
+        for(const s of candidate.spaces)if(s.label===ID['客厅']){
+          const f=s.floor??0,cells=Array.from(candidate.owners[f]).flatMap((id,i)=>id===s.id?[i]:[]);
+          if(cells.length){
+            livingArea+=cells.length*.09;
+            const xs=cells.map(i=>i%nx),ys=cells.map(i=>Math.floor(i/nx));
+            const lw=Math.max(...xs)-Math.min(...xs)+1,lh=Math.max(...ys)-Math.min(...ys)+1;
+            const asp=Math.max(lw,lh)/Math.min(lw,lh);
+            if(asp>2.0)livingPenalty+=18*(asp-2.0);
+          }
+        }
+        if(livingArea>0&&candidate.organization?.publicTrafficArea){
+          const ratio=candidate.organization.publicTrafficArea/livingArea;
+          if(ratio>0.4)livingPenalty+=25*(ratio-0.4);
+        }
+        result.quality.score+=influence*50*result.quality.neuralEnergy+(topologyPrior?45*result.quality.topologyEnergy:0)+livingPenalty;
         candidate.quality = result.quality; candidate.repairs = result.repairs; candidate.index = index; candidates.push(candidate);
         if(onFirstLayout&&!firstLayoutSent){const model=validatedModel(candidate);if(model){firstLayoutSent=true;onFirstLayout(model,index+1,budget);}}
       }
@@ -2053,17 +2182,26 @@
       const recovery = typeof module !== 'undefined' && module.exports ? require('./dataset-recovery.js') : root.DatasetRecovery;
       return recovery.recover({...options.datasetRecovery, budget:options.candidateBudget ?? 480});
     }
-    const modes=['near','hall','public'],budget=options.candidateBudget??2400;
+    const budget=options.candidateBudget??2400;
     if(!Number.isInteger(budget)||budget<1||budget>4800)throw new Error('候选预算须为1–4800整数');
-    const profile=typeof require==='function'?require('./stair-prior.json'):root.StairPriorProfile;
-    const area=options.length*options.width/1e6,aspect=Math.max(options.length,options.width)/Math.min(options.length,options.width);
-    const peers=profile.observations.slice().sort((a,b)=>(Math.abs(Math.log(a.houseArea/area))+Math.abs(a.houseAspect-aspect))-(Math.abs(Math.log(b.houseArea/area))+Math.abs(b.houseAspect-aspect))).slice(0,80);
-    const counts=modes.map(mode=>peers.filter(o=>o.mode===mode).length),near=Math.max(.1,counts[0]/peers.length),other=Math.max(1,counts[1]+counts[2]);
-    const learned=LearnedAnchors.prepare(options.learnedAnchorProfile,options.length,options.width,Math.floor(budget/4));
-    const legacyBudget=budget-learned.reduce((n,mode)=>n+mode.share,0);
-    const weights=[near,(1-near)*counts[1]/other,(1-near)*counts[2]/other],shares=weights.map(w=>Math.floor(legacyBudget*w));
-    for(let left=legacyBudget-shares.reduce((a,b)=>a+b,0),i=0;left>0;left--,i++)shares[[1,2,0][i%3]]++;
-    for(const learnedMode of learned){modes.push(learnedMode.id);shares.push(learnedMode.share);}
+    const skeletonModes=options.skeletonAnchorProfile?SkeletonAnchors.prepare(options.skeletonAnchorProfile,options.length,options.width,budget):[];
+    let modes,shares,learned=[];
+    if(skeletonModes.length){
+      modes=skeletonModes.map(m=>m.id);
+      shares=skeletonModes.map(m=>m.share);
+    }else{
+      modes=['near','hall','public'];
+      const profile=typeof require==='function'?require('./stair-prior.json'):root.StairPriorProfile;
+      const area=options.length*options.width/1e6,aspect=Math.max(options.length,options.width)/Math.min(options.length,options.width);
+      const peers=profile.observations.slice().sort((a,b)=>(Math.abs(Math.log(a.houseArea/area))+Math.abs(a.houseAspect-aspect))-(Math.abs(Math.log(b.houseArea/area))+Math.abs(b.houseAspect-aspect))).slice(0,80);
+      const counts=modes.map(mode=>peers.filter(o=>o.mode===mode).length),near=Math.max(.1,counts[0]/peers.length),other=Math.max(1,counts[1]+counts[2]);
+      learned=LearnedAnchors.prepare(options.learnedAnchorProfile,options.length,options.width,Math.floor(budget/4));
+      const legacyBudget=budget-learned.reduce((n,mode)=>n+mode.share,0);
+      const weights=[near,(1-near)*counts[1]/other,(1-near)*counts[2]/other];
+      shares=weights.map(w=>Math.floor(legacyBudget*w));
+      for(let left=legacyBudget-shares.reduce((a,b)=>a+b,0),i=0;left>0;left--,i++)shares[[1,2,0][i%3]]++;
+      for(const learnedMode of learned){modes.push(learnedMode.id);shares.push(learnedMode.share);}
+    }
     const searches=[],pool=[],representatives=[];
     const topoList=options.topologyPriors?.length?options.topologyPriors:[null];
     for(let i=0;i<modes.length;i++){
@@ -2075,7 +2213,7 @@
         const subShare=Math.floor(share/topoList.length)+(t<share%topoList.length?1:0);
         if(!subShare)continue;
         let model;
-        try{model=buildLayout({...options,topologyPrior:topo,seed:(options.seed??123)+t*7919,anchorMode:mode,learnedMode:learned.find(item=>item.id===mode),candidateBudget:subShare,onCandidateProgress:(done,total)=>options.onCandidateProgress?.(mode,done,total),onFirstLayout:options.onLayout?(first,done)=>{
+        try{model=buildLayout({...options,topologyPrior:topo,seed:(options.seed??123)+t*7919,anchorMode:mode,learnedMode:learned.find(item=>item.id===mode),skeletonMode:skeletonModes.find(item=>item.id===mode),candidateBudget:subShare,onCandidateProgress:(done,total)=>options.onCandidateProgress?.(mode,done,total),onFirstLayout:options.onLayout?(first,done)=>{
           const chosen=selectPortfolio([...pool,first]);
           options.onLayout(chosen,{policy:'all-anchor-modes',budget,partial:true,validCandidateCount:searches.reduce((sum,s)=>sum+s.validCandidateCount,0)+first.generation.validCandidateCount,selectedCount:chosen.length,searches:[...searches,{mode,budget:subShare,topologyId:topo?.id,completedCandidates:done,validCandidateCount:first.generation.validCandidateCount,status:'running'}]});
         }:null});}

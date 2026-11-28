@@ -4,9 +4,9 @@ const LOCAL_ENDPOINT=location.origin+'/api/generator/parse';
 const DEFAULT_ENDPOINT=location.origin==='http://127.0.0.1:8080'?LOCAL_ENDPOINT:(window.SpaceModalParser?.endpoint||'https://spacemodal-parser.silent-tnt.chatgpt.site/parse');
 const ANCHOR_MODES={near:'入门近梯',hall:'侧向错位',public:'前后分离'};
 const searchModeLabel=mode=>ANCHOR_MODES[mode]||(mode?.startsWith('learned-')?'学习模式 '+mode.slice(8):'搜索模式');
-const anchorLabel=m=>({direct:'入门近梯',offset:'侧向错位',separated:'前后分离'})[m.anchorValidation?.relation]||ANCHOR_MODES[m.anchorValidation?.mode]||'原布局';
+const anchorLabel=m=>m.generation?.geometry?.stairEvidence?.title||({direct:'入门近梯',offset:'侧向错位',separated:'前后分离'})[m.anchorValidation?.relation]||ANCHOR_MODES[m.anchorValidation?.mode]||'原布局';
 const state=window.GeneratorState={conditions:{...Conditions.DEFAULTS},sources:Object.fromEntries(Object.keys(Conditions.DEFAULTS).map(k=>[k,'demo_default'])),result:null,models:[],busy:false,worker:null,abort:null,volume:null,selected:null,view:'all',mode:'remote',layoutRoute:'topology-cvae',endpoint:DEFAULT_ENDPOINT};
-try{const preferences=JSON.parse(localStorage.getItem('spacemodal-generator-preferences')||'null');if(preferences){state.mode=preferences.mode==='local'?'local':'remote';state.layoutRoute=preferences.layoutRoute==='cva'?'cva':'topology-cvae';state.endpoint=preferences.endpoint||DEFAULT_ENDPOINT;state.conditions.budget=Conditions.validate({budget:preferences.budget}).budget;}}catch{}
+try{const preferences=JSON.parse(localStorage.getItem('spacemodal-generator-preferences')||'null');if(preferences){state.mode=preferences.mode==='local'?'local':'remote';state.layoutRoute=['cva','topology-cvae','skeleton-cvae'].includes(preferences.layoutRoute)?preferences.layoutRoute:'topology-cvae';state.endpoint=preferences.endpoint||DEFAULT_ENDPOINT;state.conditions.budget=Conditions.validate({budget:preferences.budget}).budget;}}catch{}
 if(location.origin==='http://127.0.0.1:8080'&&state.endpoint==='https://spacemodal-parser.silent-tnt.chatgpt.site/parse')state.endpoint=LOCAL_ENDPOINT;
 const parserRevision=window.SpaceModalParser?.revision||'defense-1';
 try{

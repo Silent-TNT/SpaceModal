@@ -1,5 +1,5 @@
-importScripts('dataset-space.js?v=dataset-space-v1','spatial-recovery-model.js?v=spatial-training-v1','dataset-recovery.js?v=section-recovery-v1','circulation.js?v=circulation-facade-joint-v1','functional-rules.js?v=circulation-facade-joint-v1','meal-routing.js?v=meal-public-route-v1','meal-geometry.js?v=meal-joint-v1','daylight.js?v=tiered-facade-v2','organization.js?v=circulation-facade-joint-v1','planning-rules.js?v=demand-program-v1','joint-planner.js?v=demand-program-v1','room-program-graph.js?v=learned-graph-v1','learned-anchor-modes.js?v=learned-graph-v1','layout-core.js?v=dataset-space-v1','inference.js?v=learned-graph-v1','topology-cvae.js?v=topology-cvae-v1','area-prior.js?v=circulation-facade-joint-v1','joint-area.js?v=circulation-facade-joint-v1');
-let modelPromise,topoModelPromise,areaPromise,stairPromise,mealPromise,jointPromise,functionalPromise,trafficPromise,anchorsPromise;
+importScripts('dataset-space.js?v=dataset-space-v1','spatial-recovery-model.js?v=spatial-training-v1','dataset-recovery.js?v=section-recovery-v1','circulation.js?v=circulation-facade-joint-v1','functional-rules.js?v=circulation-facade-joint-v1','meal-routing.js?v=meal-public-route-v1','meal-geometry.js?v=meal-joint-v1','daylight.js?v=tiered-facade-v2','organization.js?v=circulation-facade-joint-v1','planning-rules.js?v=demand-program-v1','joint-planner.js?v=demand-program-v1','room-program-graph.js?v=learned-graph-v1','learned-anchor-modes.js?v=learned-graph-v1','skeleton-anchor-modes.js?v=skeleton-v1','layout-core.js?v=dataset-space-v1','inference.js?v=learned-graph-v1','topology-cvae.js?v=topology-cvae-v1','area-prior.js?v=circulation-facade-joint-v1','joint-area.js?v=circulation-facade-joint-v1');
+let modelPromise,topoModelPromise,skeletonPromise,areaPromise,stairPromise,mealPromise,jointPromise,functionalPromise,trafficPromise,anchorsPromise;
 self.onmessage=async ({data})=>{
   try {
     if (data.datasetRecovery) {
@@ -37,7 +37,9 @@ self.onmessage=async ({data})=>{
     postMessage({phase:'正在生成并校验两层功能布局'});
     const experiment=data.layoutExperiment;
     const usesLearnedAnchors=experiment==='learned'||experiment==='feedback';
+    const usesSkeletonModes=experiment==='skeleton-cvae';
     const usesTopologyCvae=experiment!=='cva'&&!usesLearnedAnchors;
+    const skeletonProfile=usesSkeletonModes?(await (skeletonPromise ||= fetch('skeleton-anchor-modes.json').then(r=>{if(!r.ok)throw Error('3D骨架模式加载失败');return r.json();}))):null;
     const topologyPriors=usesTopologyCvae?(await (topoModelPromise ||= fetch('topology-cvae-model.json').then(r=>{if(!r.ok)throw Error('拓扑 CVAE 模型加载失败');return r.json();}).then(j=>new TopologyCVAE(j)))).sampleDiverseTopologies(referenceProgram,data.length,data.width,{numSamples:16,keep:3,seed:data.seed??20261128}):null;
     const names={near:'入门近梯',hall:'侧向错位',public:'前后分离'};
     // Typed grids are retained; bulky voxel arrays and candidate lists are not needed for display.
@@ -47,9 +49,9 @@ self.onmessage=async ({data})=>{
       generation:{...m.generation,candidateScores:undefined}});
     const metadata={roomGraph:{nodes:roomGraph.nodes,edges:roomGraph.edges},anchorLearning:learnedProfile.selection,areaPrior:{schema:areaProfile.schema,trainingCaseCount:areaProfile.training_case_count,sourceSha256:areaProfile.source_sha256,grouping:areaProfile.grouping,balconyStatistics:areaProfile.balcony_statistics,balconyCounts,program,areaBudget,jointTrainingCases:joint.meta.provenance.usable_counts.training},
       forecast:{assignments:forecast.assignments,query:forecast.query,priors:forecast.priors},
-      meta:{architecture:usesTopologyCvae?'HGNN_CVA+Topology_CVAE':neural.meta.architecture,epoch:neural.meta.epoch,source_sha256:neural.meta.source_sha256,areaArchitecture:joint.meta.architecture,areaEpoch:joint.meta.epoch,areaCheckpointSha256:joint.meta.checkpoint_sha256}};
+      meta:{architecture:usesSkeletonModes?'Skeleton_8+Topology_CVAE':usesTopologyCvae?'HGNN_CVA+Topology_CVAE':neural.meta.architecture,epoch:neural.meta.epoch,source_sha256:neural.meta.source_sha256,areaArchitecture:joint.meta.architecture,areaEpoch:joint.meta.epoch,areaCheckpointSha256:joint.meta.checkpoint_sha256}};
     const publish=(models,searchSummary,done)=>postMessage({...metadata,done,partial:!done,model:pack(models[0]),alternatives:models.slice(1).map(pack),searchSummary,elapsedSeconds:(performance.now()-start)/1000});
-    const {model,searchSummary}=LayoutCore.buildLayoutOptions({...data,roomProgram:program,searchMode:'free',plan:null,corridorWidth:1.2,candidateBudget:data.budget,neuralPrior:forecast.priors,influence:usesTopologyCvae?.45:.65,topologyPriors,roomGraph,graphFeedback:experiment==='feedback',learnedAnchorProfile:usesLearnedAnchors?learnedProfile:null,
+    const {model,searchSummary}=LayoutCore.buildLayoutOptions({...data,roomProgram:program,searchMode:'free',plan:null,corridorWidth:1.2,candidateBudget:data.budget,neuralPrior:forecast.priors,influence:usesTopologyCvae?.45:.65,topologyPriors,skeletonAnchorProfile:skeletonProfile,roomGraph,graphFeedback:experiment==='feedback',learnedAnchorProfile:usesLearnedAnchors?learnedProfile:null,
       onLayout:(models,summary)=>publish(models,summary,false),
       onCandidateProgress:(mode,done,total)=>postMessage({phase:`正在生成并校验布局：${names[mode]||'学习模式 '+mode.slice(8)} · ${done}/${total}`})},(mode,index,total)=>postMessage({phase:`正在生成并校验布局 ${index}/${total}：${names[mode]||'学习模式 '+mode.slice(8)}`}));
     publish([model,...(model.alternatives||[])],searchSummary,true);
