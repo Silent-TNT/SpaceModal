@@ -8,6 +8,8 @@
   const Traffic=typeof require==='function'?require('./circulation.js'):root.CirculationRules;
 
   const Planning=typeof require==='function'?require('./planning-rules.js'):root.PlanningRules;
+  const ProgramGraph=typeof require==='function'?require('./room-program-graph.js'):root.RoomProgramGraph;
+  const LearnedAnchors=typeof require==='function'?require('./learned-anchor-modes.js'):root.LearnedAnchorModes;
   const JointPlanner=typeof require==='function'?require('./joint-planner.js'):root.JointPlanner;
 
   // Result constraints remain separate from generation and circulation preferences.
@@ -497,8 +499,8 @@
   }
 
   function createRoomProgram(bedrooms = 2, bathrooms = 2, balconyCounts = [1,1], floorOptions = {}) {
-    if (!Number.isInteger(bedrooms) || bedrooms < 1 || bedrooms > 8 || !Number.isInteger(bathrooms) || bathrooms < 0 || bathrooms > 8)
-      throw new Error('卧室数量须为1–8，卫生间数量须为0–8。');
+    if (!Number.isInteger(bedrooms) || bedrooms < 1 || bedrooms > 11 || !Number.isInteger(bathrooms) || bathrooms < 0 || bathrooms > 8)
+      throw new Error('卧室数量须为1–11，卫生间数量须为0–8。');
     const rooms = [];
     const bedrooms0=floorOptions.bedrooms0??0,living1=floorOptions.living1??0,utility1=floorOptions.utility1??0;
     if(!Number.isInteger(bedrooms0)||bedrooms0<0||bedrooms0>bedrooms)throw Error('一层卧室数量须为0至卧室总数；二层采用剩余数量。');
@@ -840,7 +842,7 @@
     candidate.organization=Organization.evaluate(candidate);
     if(candidate.organization.accepted)return candidate;
     if(diagnostics){diagnostics.rejectionChecks.activity++;
-      if(diagnostics.examples.length<5)diagnostics.examples.push({stage:'activity-routing',issues:candidate.organization.issues});}
+      diagnostics.reportGraphIssue?.('activity-routing',candidate.organization.issues);if(diagnostics.examples.length<5)diagnostics.examples.push({stage:'activity-routing',issues:candidate.organization.issues});}
     if(candidate.organization.issues.some(issue=>issue.includes('无法容纳')))return null;
     let current=candidate;
     for(let depth=0;depth<2;depth++){
@@ -1112,7 +1114,7 @@
     if(stairW>nx||stairH>ny)return null;
     return {stairX,stairY,stairW,stairH,entryX,entryY,entryW,entryH,stairEvidence:{revision:profile.revision,sourceSha256:profile.sourceSha256,trainingCaseCount:profile.trainingCaseCount,sourceCase:sample.case,templateMm:[stairW*300,stairH*300],sampleMode:sample.mode}};
   }
-  function freePartitionCandidate(nx,ny,seed,index,program,corridorWidth,neuralPrior=null,influence=0,anchorMode=null,diagnostics=null,anchorOverride=null,refine=true){
+  function freePartitionCandidate(nx,ny,seed,index,program,corridorWidth,neuralPrior=null,influence=0,anchorMode=null,diagnostics=null,anchorOverride=null,refine=true,topologyPrior=null){
     if(refine&&!anchorOverride&&index%12===0&&program.some(r=>r.circulationRevision===Traffic.REVISION)){
       const topology=interiorTopologyCandidate(nx,ny,seed,index,program,corridorWidth,anchorMode);
       if(topology)return topology;
@@ -1133,7 +1135,7 @@
       const demand=demandJointCandidate(nx,ny,seed,index,program,corridorWidth,anchorMode,diagnostics);
       if(demand)return demand;
     }
-    const args=[nx,ny,seed,index,program,corridorWidth,neuralPrior,influence,anchorMode,diagnostics,anchorOverride,refine];
+    const args=[nx,ny,seed,index,program,corridorWidth,neuralPrior,influence,anchorMode,diagnostics,anchorOverride,refine,0,null,false,topologyPrior];
     const first=freePartitionAttempt(...args);if(first||!refine)return first;
     if(diagnostics)diagnostics.mealRepartitions=(diagnostics.mealRepartitions||0)+1;
     const second=freePartitionAttempt(...args,0,index%4===2);if(second)return second;
@@ -1435,7 +1437,7 @@
     candidate.geometry.functionalStages.push({stage:'joint-topology',issues:[],rooms:Functional.evaluate(candidate,program).reports.map(r=>({key:r.key,area:r.area,aspect:r.aspect}))});
     return coordinateCirculation(candidate,program);
   }
-  function freePartitionAttempt(nx,ny,seed,index,program,corridorWidth,neuralPrior=null,influence=0,anchorMode=null,diagnostics=null,anchorOverride=null,refine=true,upperVariant=0,pairedOverride=null,protectLiving=false) {
+  function freePartitionAttempt(nx,ny,seed,index,program,corridorWidth,neuralPrior=null,influence=0,anchorMode=null,diagnostics=null,anchorOverride=null,refine=true,upperVariant=0,pairedOverride=null,protectLiving=false,topologyPrior=null) {
     let r=rng((seed+Math.imul(index+1,0x85EBCA6B))>>>0);const trees=[];
     // Leave geometric packing slack: the budget is a final allocation goal, not
     // a demand that every initial rectangle consumes its full share before routing.
@@ -1451,7 +1453,7 @@
     const evaluationProgram=program;
     const hubKey=index%2===0?'dining':'living',hub=program.find(room=>room.key===hubKey);
     const hubs=anchorMode==='public'&&index%3===2?[hub,program.find(room=>room.key===(hubKey==='dining'?'living':'dining'))]:[hub];
-    const anchor=sampleStairAnchor(nx,ny,anchorMode||'public',r);if(!anchor)return null;
+    const anchor=anchorOverride?.learned||sampleStairAnchor(nx,ny,anchorMode||'public',r);if(!anchor)return null;
     const {stairW,stairH,entryW,entryH,entryY}=anchor;
     let {stairX,stairY,entryX}=anchor;
     const gap=0;
@@ -1652,10 +1654,25 @@
       for(const room of pending) {
         const choices=leaves(root).filter(node=>!node.room&&fits(node,room));
         for(let i=choices.length-1;i>0;i--){const j=Math.floor(r()*(i+1));[choices[i],choices[j]]=[choices[j],choices[i]];}
-        let placed=false;
+        let placed=false,frontageBlocked=false,frontageCandidate=false;
         const prior=neuralPrior?.[room.key==='pair'?primary.key:room.key];
         const energy=(x,y)=>prior?Math.min(100,Math.pow((x/nx-prior.cx)/prior.sx,4)+Math.pow((y/ny-prior.cy)/prior.sy,4)):0;
-        if(prior && r()<influence)choices.sort((a,b)=>energy(a.x+a.w/2,a.y+a.h/2)-energy(b.x+b.w/2,b.y+b.h/2));
+        const rKey=room.key==='pair'?primary.key:room.key;
+        const topoCost=node=>{
+          if(!topologyPrior?.edgeMap)return 0;
+          let score=0;
+          const placedRooms=leaves(root).filter(n=>n.room&&n.room.key);
+          for(const pNode of placedRooms){
+            const touches=(node.x===pNode.x+pNode.w||pNode.x===node.x+node.w)&&Math.min(node.y+node.h,pNode.y+pNode.h)>Math.max(node.y,pNode.y) ||
+                          (node.y===pNode.y+pNode.h||pNode.y===node.y+node.h)&&Math.min(node.x+node.w,pNode.x+pNode.w)>Math.max(node.x,pNode.x);
+            if(!touches)continue;
+            const pk=rKey<pNode.room.key?`${room.floor}:${rKey}:${pNode.room.key}`:`${room.floor}:${pNode.room.key}:${rKey}`;
+            const edge=topologyPrior.edgeMap.get(pk);
+            if(edge)score+=(0.5-edge.adjProb)*4;
+          }
+          return score;
+        };
+        if((prior||topologyPrior) && r()<Math.max(influence,topologyPrior?0.7:0))choices.sort((a,b)=>(topoCost(a)+energy(a.x+a.w/2,a.y+a.h/2))-(topoCost(b)+energy(b.x+b.w/2,b.y+b.h/2)));
         for(const node of choices) {
           const min=Math.ceil(room.minWidth/.3-1e-9),publicMin=Math.ceil(open.minWidth/.3-1e-9);
           const area=Math.max(room.minArea,room.targetArea*scale*(.85+r()*.25))/.09;
@@ -1676,7 +1693,8 @@
               const x=node.x+(xh?node.w-w:0),y=node.y+(yh?node.h-h:0);
               return ((x===0||x+w===nx)&&h*.3+1e-8>=frontage)||((y===0||y+h===ny)&&w*.3+1e-8>=frontage);
             });
-            if(!corners.length)continue;
+            if(!corners.length){frontageBlocked=true;continue;}
+            frontageCandidate=true;
             const servicePosition=corner=>{
               const x=node.x+(corner[0]?node.w-w:0),y=node.y+(corner[1]?node.h-h:0);
               const targets=leaves(root).filter(n=>n.room&&(room.label===8?[3,5].includes(n.room.label):room.label===5?[5,8].includes(n.room.label):false));
@@ -1712,7 +1730,10 @@
           } else patch.room=room;
           placed=true;break;
         }
-        if(!placed)return null;
+        if(!placed){
+          if(frontageBlocked&&!frontageCandidate)diagnostics?.reportGraphIssue?.('placement',[room.key+'缺少可用采光外墙']);
+          return null;
+        }
       }
     }
     let retryUpper=false;
@@ -1744,7 +1765,7 @@
       const programCheck=validateProgram(candidate,evaluationProgram);
       const lowerKeys=program.filter(room=>room.floor===0).map(room=>room.key);
       retryUpper=!programCheck.issues.some(issue=>lowerKeys.some(key=>issue.startsWith(key)))&&candidate.owners[0].every(id=>id>=0);
-      if(!roomConnectivity(candidate)||!programCheck.accepted){if(diagnostics){diagnostics.rejectionChecks.dimensions++;if(diagnostics.examples.length<5)diagnostics.examples.push({stage:'program',issues:programCheck.issues});}return null;}
+      if(!roomConnectivity(candidate)||!programCheck.accepted){diagnostics?.reportGraphIssue?.('program',programCheck.issues);if(diagnostics){diagnostics.rejectionChecks.dimensions++;if(diagnostics.examples.length<5)diagnostics.examples.push({stage:'program',issues:programCheck.issues});}return null;}
       const organized=repairOrganization(candidate,evaluationProgram,diagnostics);
       return organized?coordinateCirculation(organized,evaluationProgram):null;
     };
@@ -1785,7 +1806,7 @@
       for(const change of shifts){
         if(Object.values(change).some(v=>v<0)||change.stairX+stairW>nx||change.stairY+stairH>ny)continue;
         if(diagnostics)diagnostics.globalTrials++;
-        const next=freePartitionCandidate(nx,ny,seed,index,program,corridorWidth,neuralPrior,influence,anchorMode,diagnostics,{stairX,stairY,entryX,...change},false);
+        const next=freePartitionCandidate(nx,ny,seed,index,program,corridorWidth,neuralPrior,influence,anchorMode,diagnostics,{...anchorOverride,stairX,stairY,entryX,...change},false);
         if(accepted(next)&&preference(next)<preference(candidate)){
           next.geometry.globalAdjustments=[...candidate.geometry.globalAdjustments,{change,beforeScore:preference(candidate),afterScore:preference(next)}];candidate=next;
         }
@@ -1849,6 +1870,30 @@
     return sum/Math.max(1,count);
   }
 
+  function topologyEnergy(candidate,topologyPrior) {
+    if(!topologyPrior?.edgeMap)return 0;
+    const actual=new Set();
+    const nx=candidate.nx,ny=candidate.ny;
+    for(let f=0;f<2;f++){
+      const grid=candidate.owners[f];
+      for(let y=0;y<ny;y++)for(let x=0;x<nx;x++){
+        const a=grid[y*nx+x];if(a<=0||!candidate.spaces[a]?.key)continue;
+        const ka=candidate.spaces[a].key;
+        if(x+1<nx){const b=grid[y*nx+x+1];if(b>0&&b!==a&&candidate.spaces[b]?.key){const kb=candidate.spaces[b].key;actual.add(ka<kb?`${f}:${ka}:${kb}`:`${f}:${kb}:${ka}`);}}
+        if(y+1<ny){const b=grid[(y+1)*nx+x];if(b>0&&b!==a&&candidate.spaces[b]?.key){const kb=candidate.spaces[b].key;actual.add(ka<kb?`${f}:${ka}:${kb}`:`${f}:${kb}:${ka}`);}}
+      }
+    }
+    let loss=0,weightSum=0;
+    for(const [pairKey,edge] of topologyPrior.edgeMap.entries()){
+      const conf=Math.abs(edge.adjProb-0.5)*2;
+      if(conf<0.1)continue;
+      const hit=actual.has(pairKey)?1:0;
+      loss+=conf*Math.abs(hit-edge.adjProb);
+      weightSum+=conf;
+    }
+    return weightSum>0?loss/weightSum:0;
+  }
+
   function diverseCandidates(candidates) {
     if(!candidates.length)return [];
     const contacts=candidate=>{
@@ -1895,10 +1940,10 @@
     return selected.sort((a,b)=>a.generation.score-b.generation.score);
   }
 
-  function buildLayout({ length, width, seed, plan = null, roomProgram = null, searchMode = 'classic', corridorWidth = 1.2, neuralPrior=null, influence=0, candidateBudget=null, anchorMode=null, onCandidateProgress=null, onFirstLayout=null }) {
-    if(anchorMode!==null&&(!['near','hall','public'].includes(anchorMode)||searchMode!=='free'))throw new Error('入口—楼梯模式须用于自由分割，支持 near、hall、public。');
-    if (![length, width].every(n => Number.isInteger(n) && n >= 6000 && n <= 18000 && n % RULES.cell === 0)) {
-      throw new Error('请输入6000–18000 mm且可被300 mm整除的长度和宽度。');
+  function buildLayout({ length, width, seed, plan = null, roomProgram = null, searchMode = 'classic', corridorWidth = 1.2, neuralPrior=null, influence=0, candidateBudget=null, anchorMode=null, onCandidateProgress=null, onFirstLayout=null, learnedMode=null, roomGraph=null, graphFeedback=false, topologyPrior=null }) {
+    if(anchorMode!==null&&(!['near','hall','public'].includes(anchorMode)&&anchorMode!==learnedMode?.id||searchMode!=='free'))throw new Error('入口—楼梯模式须用于自由分割，支持 near、hall、public。');
+    if (![length, width].every(n => Number.isSafeInteger(n) && n > 0 && n % RULES.cell === 0)) {
+      throw new Error('长度和宽度须为300 mm的正整数倍。');
     }
     if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) throw new Error('随机种子须为0–4294967295的整数。');
     if (plan) {
@@ -1906,6 +1951,8 @@
       if (Object.entries(options).some(([key, values]) => !values.includes(plan[key]))) throw new Error('需求中存在不支持的布局参数。');
     }
     const nx = length / RULES.cell, ny = width / RULES.cell, slab = nx * ny;
+    if (slab * TOTAL_CELLS > 1000000)
+      throw new Error('本次网格超过浏览器生成预算，请缩小生成范围。');
     if(roomProgram) {
       if(!Array.isArray(roomProgram)||!roomProgram.length || roomProgram.length>30 || new Set(roomProgram.map(room=>room.key)).size!==roomProgram.length ||
         roomProgram.some(room=>typeof room.key!=='string'||!Number.isInteger(room.label)||!LABELS[room.label]||![0,1].includes(room.floor)||![room.targetArea,room.minArea,room.minWidth].every(n=>Number.isFinite(n)&&n>0)||room.targetArea<room.minArea)) throw new Error('房间清单无效：目标面积不得小于最小面积，面积和宽度须为正数。');
@@ -1925,6 +1972,9 @@
     if(candidateBudget!==null && (!Number.isInteger(candidateBudget)||candidateBudget<1||candidateBudget>4800))throw new Error('候选预算须为1–4800整数');
     const budget=candidateBudget??(searchMode==='free'?2400:roomProgram?Math.min(240,48+roomProgram.length*8):SEARCH_BUDGET);
     const diagnostics={attempts:budget,rejectionChecks:{partition:0,fill:0,dimensions:0,activity:0,access:0,anchors:0},globalTrials:0,corridorTrials:0,corridorRepairs:0,examples:[]};
+    const feedback=roomGraph&&ProgramGraph.feedback(roomGraph,neuralPrior,graphFeedback);
+    if(feedback){diagnostics.graphFeedback=feedback.summary;Object.defineProperty(diagnostics,'reportGraphIssue',{value:feedback.report});}
+    if(learnedMode)diagnostics.learnedAnchors={proposed:0,unavailable:0};
     const candidates = [];
     function validatedModel(c) {
       const voxels = new Int16Array(slab * TOTAL_CELLS), spaceIds = new Int32Array(voxels.length);
@@ -1934,7 +1984,7 @@
       }
       const actualCoordination=roomProgram?.some(r=>r.circulationRevision===Traffic.REVISION)?Traffic.actualBudget(c,roomProgram):null;
       const model = { nx, ny, nz: TOTAL_CELLS, cell: RULES.cell, floorCount: RULES.floorCount,
-        floorHeight: RULES.floorHeight, seed, voxels, spaceIds, spaces: c.spaces, floors: c.floors,
+        floorHeight: RULES.floorHeight, seed, anchorMode:c.anchorMode, voxels, spaceIds, spaces: c.spaces, floors: c.floors,
         floorSpaces: c.owners, traffic:roomProgram?.some(r=>r.circulationRevision===Traffic.REVISION)?Traffic.evaluate(c,roomProgram):undefined,functional:Functional.evaluate(c,actualCoordination?.program||roomProgram||[]),functionalRelations:c.quality.functionalRelations,daylightPolicy:c.daylightPolicy,daylight:c.daylightPolicy?BedroomDaylight.evaluate(c):undefined,mealPolicy:c.mealPolicy,mealGeometry:c.mealPolicy?MealGeometry.evaluate(c):undefined,kitchenDining:c.quality.kitchenDining, connections: c.quality.doors, organization:c.organization,organizationPolicy:c.organizationPolicy,publicShapePolicy:c.publicShapePolicy, corridorWidth:c.corridorWidth,
         generation: { functionalRevision:roomProgram?.some(r=>r.functionalRevision)?Functional.REVISION:undefined,areaBudgetRevision:roomProgram?.some(r=>r.areaBudgetRevision)?'joint-area-v1':undefined,floorProgramRevision:'floor-program-v1',ruleRevision:'stair-terminal-v6',shapeRevision:'public-shape-v1',entryRevision:ENTRY_RULES.revision,stairRevision:searchMode==='free'?'stair-joint-v1':undefined,diagnostics,organization:c.organization,routingEvidence:c.routingEvidence,bedroomRules:BEDROOM_RULES,strategy: searchMode==='free'?'free-bsp-local':roomProgram?'room-program-partition':'shared-open-circulation', candidateCount: budget,
           selectedCandidate: c.index, geometry: c.geometry, score: c.quality.score,
@@ -1949,6 +1999,7 @@
       model.validation = validateLayout(model);
       if(roomProgram?.some(r=>r.functionalRevision))model.generation.geometry={...model.generation.geometry,functionalStages:[...(model.generation.geometry.functionalStages||[]),{stage:'final-export-check',issues:model.functional.issues,rooms:model.functional.reports.map(r=>({key:r.key,area:r.area,aspect:r.aspect}))}]};
       model.anchorValidation=validateAnchors(model);
+      if(roomGraph)model.generation.observedGraph=ProgramGraph.observed(model,roomGraph);
       model.circulation = validateCirculation(model);
       if(roomProgram)model.programValidation=validateProgram(model,roomProgram);
       return model.validation.accepted && model.circulation.accepted && model.programValidation?.accepted!==false && model.anchorValidation.accepted && model.functional.accepted && model.functionalRelations.accepted && model.traffic?.accepted!==false && actualCoordination?.accepted!==false ? model : null;
@@ -1956,7 +2007,12 @@
     let firstLayoutSent=false;
     for (let index = 0; index < budget; index++) {
       if(index%100===0)onCandidateProgress?.(index,budget);
-      const candidate = searchMode==='free'?freePartitionCandidate(nx,ny,seed,index,roomProgram,corridorWidth,neuralPrior,influence,anchorMode,diagnostics):roomProgram?programCandidate(nx,ny,seed,plan,index,roomProgram):partitionCandidate(nx, ny, seed, plan, index);
+      const effectivePrior=feedback?feedback.forCandidate(index):neuralPrior;
+      const sampled=learnedMode&&LearnedAnchors.sample(nx,ny,rng((seed+Math.imul(index+1,0x85EBCA6B))>>>0),learnedMode,roomProgram.find(r=>r.key==='entry'));
+      if(learnedMode)diagnostics.learnedAnchors[sampled?'proposed':'unavailable']++;
+      const candidate = searchMode==='free'?
+        (!learnedMode||sampled?freePartitionCandidate(nx,ny,seed,index,roomProgram,corridorWidth,effectivePrior,influence,anchorMode,diagnostics,sampled?{learned:sampled}:null,true,topologyPrior):null):
+        roomProgram?programCandidate(nx,ny,seed,plan,index,roomProgram):partitionCandidate(nx, ny, seed, plan, index);
       if(!candidate){diagnostics.rejectionChecks.partition++;continue;}
       if(roomProgram?.some(r=>r.circulationRevision===Traffic.REVISION)&&!Traffic.evaluate(candidate,roomProgram).accepted){diagnostics.rejectionChecks.traffic=(diagnostics.rejectionChecks.traffic||0)+1;continue;}
       if (!roomConnectivity(candidate)) continue;
@@ -1964,12 +2020,14 @@
       if(roomProgram) {
         const actual=roomProgram.some(r=>r.circulationRevision===Traffic.REVISION)?Traffic.actualBudget(candidate,roomProgram):{program:roomProgram};
         const check=validateProgram(candidate,actual.program);
+        if(!check.accepted)feedback?.report('final-program',check.issues);
         if(!result.quality.reachable || !check.accepted)continue;
         result.quality.score+=check.reports.reduce((sum,room)=>sum+areaDeviation(room,room.area)*20,0)+check.corridorBudgets.reduce((sum,b)=>sum+b.excessArea/(slab*.09)*30,0);
         if(candidate.mealPolicy)result.quality.score+=MealGeometry.evaluate(candidate).penalty;
       }
       if (result) { result.quality.neuralEnergy=neuralEnergy(candidate,neuralPrior);
-        result.quality.score+=influence*50*result.quality.neuralEnergy;
+        result.quality.topologyEnergy=topologyPrior?topologyEnergy(candidate,topologyPrior):0;
+        result.quality.score+=influence*50*result.quality.neuralEnergy+(topologyPrior?45*result.quality.topologyEnergy:0);
         candidate.quality = result.quality; candidate.repairs = result.repairs; candidate.index = index; candidates.push(candidate);
         if(onFirstLayout&&!firstLayoutSent){const model=validatedModel(candidate);if(model){firstLayoutSent=true;onFirstLayout(model,index+1,budget);}}
       }
@@ -1991,29 +2049,42 @@
   }
 
   function buildLayoutOptions(options,onProgress=()=>{}) {
+    if (options.datasetRecovery) {
+      const recovery = typeof module !== 'undefined' && module.exports ? require('./dataset-recovery.js') : root.DatasetRecovery;
+      return recovery.recover({...options.datasetRecovery, budget:options.candidateBudget ?? 480});
+    }
     const modes=['near','hall','public'],budget=options.candidateBudget??2400;
     if(!Number.isInteger(budget)||budget<1||budget>4800)throw new Error('候选预算须为1–4800整数');
     const profile=typeof require==='function'?require('./stair-prior.json'):root.StairPriorProfile;
     const area=options.length*options.width/1e6,aspect=Math.max(options.length,options.width)/Math.min(options.length,options.width);
     const peers=profile.observations.slice().sort((a,b)=>(Math.abs(Math.log(a.houseArea/area))+Math.abs(a.houseAspect-aspect))-(Math.abs(Math.log(b.houseArea/area))+Math.abs(b.houseAspect-aspect))).slice(0,80);
     const counts=modes.map(mode=>peers.filter(o=>o.mode===mode).length),near=Math.max(.1,counts[0]/peers.length),other=Math.max(1,counts[1]+counts[2]);
-    const weights=[near,(1-near)*counts[1]/other,(1-near)*counts[2]/other],shares=weights.map(w=>Math.floor(budget*w));
-    for(let left=budget-shares.reduce((a,b)=>a+b,0),i=0;left>0;left--,i++)shares[[1,2,0][i%3]]++;
+    const learned=LearnedAnchors.prepare(options.learnedAnchorProfile,options.length,options.width,Math.floor(budget/4));
+    const legacyBudget=budget-learned.reduce((n,mode)=>n+mode.share,0);
+    const weights=[near,(1-near)*counts[1]/other,(1-near)*counts[2]/other],shares=weights.map(w=>Math.floor(legacyBudget*w));
+    for(let left=legacyBudget-shares.reduce((a,b)=>a+b,0),i=0;left>0;left--,i++)shares[[1,2,0][i%3]]++;
+    for(const learnedMode of learned){modes.push(learnedMode.id);shares.push(learnedMode.share);}
     const searches=[],pool=[],representatives=[];
+    const topoList=options.topologyPriors?.length?options.topologyPriors:[null];
     for(let i=0;i<modes.length;i++){
       const mode=modes[i],share=shares[i];
       onProgress(mode,i+1,modes.length);
       if(!share){searches.push({mode,budget:0,validCandidateCount:0,status:'skipped'});continue;}
-      let model;
-      try{model=buildLayout({...options,anchorMode:mode,candidateBudget:share,onCandidateProgress:(done,total)=>options.onCandidateProgress?.(mode,done,total),onFirstLayout:options.onLayout?(first,done)=>{
-        const chosen=selectPortfolio([...pool,first]);
-        options.onLayout(chosen,{policy:'all-anchor-modes',budget,partial:true,validCandidateCount:searches.reduce((sum,s)=>sum+s.validCandidateCount,0)+first.generation.validCandidateCount,selectedCount:chosen.length,searches:[...searches,{mode,budget:share,completedCandidates:done,validCandidateCount:first.generation.validCandidateCount,status:'running'}]});
-      }:null});}
-      catch(e){if(!e.message.startsWith('当前')||!e.message.includes('个候选内未找到'))throw e;
-        searches.push({mode,budget:share,validCandidateCount:0,status:'not_found',diagnostics:e.diagnostics});continue;}
-      searches.push({mode,budget:share,validCandidateCount:model.generation.validCandidateCount,status:'found',diagnostics:model.generation.diagnostics});
-      representatives.push(model);pool.push(model,...(model.alternatives||[]));
-      if(options.onLayout){const chosen=selectPortfolio(pool);options.onLayout(chosen,{policy:'all-anchor-modes',budget,partial:true,validCandidateCount:searches.reduce((sum,s)=>sum+s.validCandidateCount,0),selectedCount:chosen.length,searches:[...searches]});}
+      for(let t=0;t<topoList.length;t++){
+        const topo=topoList[t];
+        const subShare=Math.floor(share/topoList.length)+(t<share%topoList.length?1:0);
+        if(!subShare)continue;
+        let model;
+        try{model=buildLayout({...options,topologyPrior:topo,seed:(options.seed??123)+t*7919,anchorMode:mode,learnedMode:learned.find(item=>item.id===mode),candidateBudget:subShare,onCandidateProgress:(done,total)=>options.onCandidateProgress?.(mode,done,total),onFirstLayout:options.onLayout?(first,done)=>{
+          const chosen=selectPortfolio([...pool,first]);
+          options.onLayout(chosen,{policy:'all-anchor-modes',budget,partial:true,validCandidateCount:searches.reduce((sum,s)=>sum+s.validCandidateCount,0)+first.generation.validCandidateCount,selectedCount:chosen.length,searches:[...searches,{mode,budget:subShare,topologyId:topo?.id,completedCandidates:done,validCandidateCount:first.generation.validCandidateCount,status:'running'}]});
+        }:null});}
+        catch(e){if(!e.message.startsWith('当前')||!e.message.includes('个候选内未找到'))throw e;
+          searches.push({mode,budget:subShare,topologyId:topo?.id,validCandidateCount:0,status:'not_found',diagnostics:e.diagnostics});continue;}
+        searches.push({mode,budget:subShare,topologyId:topo?.id,validCandidateCount:model.generation.validCandidateCount,status:'found',diagnostics:model.generation.diagnostics});
+        representatives.push(model);pool.push(model,...(model.alternatives||[]));
+        if(options.onLayout){const chosen=selectPortfolio(pool);options.onLayout(chosen,{policy:'all-anchor-modes',budget,partial:true,validCandidateCount:searches.reduce((sum,s)=>sum+s.validCandidateCount,0),selectedCount:chosen.length,searches:[...searches]});}
+      }
     }
     if(!representatives.length){const error=new Error(`当前总预算${budget}个候选内，各布局模式均未找到合格方案。请增加预算、换种子或调整尺寸与房间数量。`);error.searchSummary={policy:'all-anchor-modes',budget,validCandidateCount:0,selectedCount:0,searches};throw error;}
     // Keep quality-comparable, structurally different options; never pad to four.

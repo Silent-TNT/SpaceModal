@@ -2,7 +2,7 @@
   'use strict';
   const DEFAULTS={length:10800,width:10800,bedrooms:3,bedrooms0:1,living1:1,utility1:1,bathrooms:2,balconies0:-1,balconies1:-1,seed:123,budget:2400};
   const keys=Object.keys(DEFAULTS);
-  const num=s=>/^\d+(?:\.\d+)?$/.test(s)?Number(s):({'零':0,'一':1,'两':2,'二':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9,'十':10}[s]);
+  const num=s=>/^\d+(?:\.\d+)?$/.test(s)?Number(s):({'零':0,'一':1,'两':2,'二':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9,'十':10,'十一':11}[s]);
   function validate(patch) {
     if(!patch||typeof patch!=='object'||Array.isArray(patch))throw Error('需求解析没有返回有效字段');
     for(const [k,v] of Object.entries(patch)) {
@@ -10,9 +10,9 @@
       if(k==='anchorMode'){if(!['near','hall','public'].includes(v))throw Error('入口—楼梯模式无效');continue;}
       if(!keys.includes(k))throw Error('解析返回了未支持的条件：'+k);
       if(typeof v!=='number'||!Number.isFinite(v)||!Number.isInteger(v))throw Error(k+' 必须为整数');
-      if(['length','width'].includes(k)&&(v<6000||v>18000||v%300))throw Error('长宽须在 6–18 米内，并符合 0.3 米模数；请修改尺寸。');
-      if(['bedrooms','bathrooms'].includes(k)&&(v<1||v>8))throw Error('当前 demo 支持 1–8 间卧室、1–8 间卫生间。');
-      if(k==='bedrooms0'&&(v<0||v>8))throw Error('一层卧室数量须为0–8间。');
+      if(['length','width'].includes(k)&&(!Number.isSafeInteger(v)||v<=0||v%300))throw Error('长宽须为300 mm的正整数倍。');
+      if((k==='bedrooms'&&(v<1||v>11))||(k==='bathrooms'&&(v<1||v>8)))throw Error('工作台支持1–11间卧室、1–8间卫生间。');
+      if(k==='bedrooms0'&&(v<0||v>11))throw Error('一层卧室数量须为0–11间。');
       if(['living1','utility1'].includes(k)&&(v<0||v>1))throw Error('二层客厅和家政用房须为0或1间。');
       if(['balconies0','balconies1'].includes(k)&&(v< -1||v>4))throw Error('每层阳台支持0–4个；-1表示采用训练集统计默认值');
       if(k==='seed'&&(v<0||v>4294967295))throw Error('种子须为 0–4294967295 的整数');
@@ -23,7 +23,7 @@
   }
   function local(text,current) {
     const patch={},unsupported=[];
-    const n='([0-9]+(?:\\.[0-9]+)?|[零一二两三四五六七八九十])';
+    const n='([0-9]+(?:\\.[0-9]+)?|十一|[零一二两三四五六七八九十])';
     let upperBedrooms;
     const general=text.replace(/(一层|一楼|首层|1层|二层|二楼|2层)([^，。；;\n]*?)(?=(?:一层|一楼|首层|1层|二层|二楼|2层)|[，。；;\n]|$)/g,(match,floor,description)=>{
       const lower=/^(一|首|1)/.test(floor);let rest=description,recognized=false;
@@ -72,7 +72,7 @@
     return {patch:validate(patch),unsupported:[...new Set(unsupported)]};
   }
   const SYSTEM=`你是二层住宅需求解析器，只输出 JSON，不生成几何。格式：{"patch":{},"unsupported":[]}。
-patch 只包含用户本轮明确修改的字段：length,width（毫米，6000–18000 且300整除）、bedrooms,bathrooms（1–8整数）、bedrooms0（一层卧室数量，0至卧室总数；二层采用剩余数量）、living1,utility1（二层客厅、家政用房数量，0或1整数）、seed（0–4294967295整数）、budget（1–4800整数）。balconies0,balconies1（一、二层阳台数量，0–4整数，-1采用统计默认值）。一层一间卧室只改变bedrooms0，不把卧室总数改成1；两层卧室数量均明确时合计为bedrooms。二层设客厅或家政用房设对应字段1，不设则0。不要阳台时均设0，未指定楼层的阳台数量写入unsupported要求按层指定。不得补写未修改字段，不得将不合模数尺寸擅自四舍五入。允许参考当前条件理解增加/减少。换方案时 seed 加1。
+patch 只包含用户本轮明确修改的字段：length,width（毫米，正整数且300整除）、bedrooms（1–11整数）、bathrooms（1–8整数）、bedrooms0（一层卧室数量，0至卧室总数；二层采用剩余数量）、living1,utility1（二层客厅、家政用房数量，0或1整数）、seed（0–4294967295整数）、budget（1–4800整数）。balconies0,balconies1（一、二层阳台数量，0–4整数，-1采用统计默认值）。一层一间卧室只改变bedrooms0，不把卧室总数改成1；两层卧室数量均明确时合计为bedrooms。二层设客厅或家政用房设对应字段1，不设则0。不要阳台时均设0，未指定楼层的阳台数量写入unsupported要求按层指定。不得补写未修改字段，不得将不合模数尺寸擅自四舍五入。允许参考当前条件理解增加/减少。换方案时 seed 加1。
 生成边界是矩形范围，固定二层，每层3000mm。支持长宽、卧室总数及一层卧室数、二层客厅和家政用房、卫生间总数、每层阳台数量、种子、预算。位置、朝向、面积、挑空及其他功能增减不支持，原样列入unsupported，不能承诺实现。非住宅生成或无法理解的请求也写入unsupported。中文数字转整数。`;
   async function remote(text,current,config,signal) {
     const url=new URL(config.endpoint);

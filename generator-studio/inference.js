@@ -14,8 +14,10 @@
       const variance=row.reduce((a,b)=>a+(b-mean)**2,0)/row.length;
       return row.map((v,i)=>Math.fround((v-mean)/Math.sqrt(variance+1e-5)*this.weights[name+'.weight'].data[i]+this.weights[name+'.bias'].data[i]));
     }
-    predict(program,length,width) {
-      const query=[{key:'stairs',label:7,floors:[0,1],targetArea:5.76},...program.map(r=>({...r,floors:[r.floor]}))];
+    predict(program,length,width,graph=null) {
+      const query=graph?graph.rooms.map(room=>({...room,floors:graph.edges
+        .filter(edge=>edge.to===room.key&&edge.from.startsWith('floor-'))
+        .map(edge=>Number(edge.from.slice(6)))})):[{key:'stairs',label:7,floors:[0,1],targetArea:5.76},...program.map(r=>({...r,floors:[r.floor]}))];
       query.sort((a,b)=>a.label-b.label || a.floors[0]-b.floors[0] || (a.key<b.key?-1:a.key>b.key?1:0));
       const counts={};
       const x=query.map(r=>{
