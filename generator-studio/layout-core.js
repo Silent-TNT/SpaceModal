@@ -230,7 +230,8 @@
         shapePenalty += Math.max(0, Math.max(w / h, h / w) - 2.5);
         if(OPEN_LABELS.includes(spaces[a.sid].label)){
           const metrics=spaceShapeMetrics(owners[a.floor],nx,a.sid);
-          shapePenalty+=metrics.concaveCorners*3+(1-a.count/(w*h))*8;
+          const concavePen=spaces[a.sid].label===ID['客厅']&&metrics.concaveCorners>=2?metrics.concaveCorners*25:metrics.concaveCorners*4;
+          shapePenalty+=concavePen+(1-a.count/(w*h))*8;
         }
         if(name==='卧室')shapePenalty+=Math.max(0,Math.max(w/h,h/w)-BEDROOM_RULES.preferredAspect)*10;
         reports.push({ spaceId: a.sid, floor: a.floor, area: a.count * .09, targetArea: roomTarget * slab * .09 });
@@ -324,8 +325,10 @@
     for(const hall of spaces.filter(s=>s.generated&&s.key.includes(':shared-hall-'))){
       const incident=doors.filter(e=>e.a===hall.id||e.b===hall.id);
       if(incident.length!==1)continue;
-      const face=edges.find(e=>(e.a===hall.id||e.b===hall.id)&&spaces[e.a===hall.id?e.b:e.a].label===ID['阳台']&&portalFace(e));
-      if(face)doors.push(portal(face,'door'));
+      const connectedId=incident[0].a===hall.id?incident[0].b:incident[0].a;
+      const face=edges.find(e=>(e.a===hall.id||e.b===hall.id)&&(e.a===hall.id?e.b:e.a)!==connectedId&&spaces[e.a===hall.id?e.b:e.a].label===ID['阳台']&&portalFace(e))
+        ||edges.find(e=>(e.a===hall.id||e.b===hall.id)&&(e.a===hall.id?e.b:e.a)!==connectedId&&OPEN_LABELS.includes(spaces[e.a===hall.id?e.b:e.a].label)&&portalFace(e));
+      if(face)doors.push(portal(face,OPEN_LABELS.includes(spaces[face.a===hall.id?face.b:face.a].label)?'open':'door'));
     }
     const kitchenDining=MealRouting.evaluate(candidate,doors);
     const access = validateCirculation({...candidate,floorSpaces:owners,spaces,connections:doors});
@@ -345,8 +348,26 @@
     const openFraction = [...areas.values()].filter(a=>OPEN_LABELS.includes(spaces[a.sid].label)).reduce((sum,a)=>sum+a.count,0)/(slab*2);
     const traffic=organization?(organization.publicTrafficArea+organization.corridorArea)/(slab*.09*2):corridorFraction;
     const routeCost=organization?organization.meanRouteLength/(Math.sqrt(slab)*.3):0;
+    let balconyPenalty=0;
+    for(const b of spaces.filter(s=>s.label===ID['阳台'])){
+      const bDoors=doors.filter(d=>d.a===b.id||d.b===b.id);
+      const hasHomeDoor=bDoors.some(d=>{const o=spaces[d.a===b.id?d.b:d.a];return o&&[ID['卧室'],ID['客厅'],ID['餐厅'],ID['多功能室']].includes(o.label);});
+      if(!hasHomeDoor)balconyPenalty+=25;
+      const touchesBed=bDoors.some(d=>spaces[d.a===b.id?d.b:d.a]?.label===ID['卧室']);
+      if(!touchesBed)balconyPenalty+=8;
+      const a=areas.get(`${b.floor??1}:${b.id}`);
+      if(a&&a.maxY===ny-1&&a.minY>0)balconyPenalty+=6;
+    }
+    let thinNotchPenalty=0;
+    for(const a of areas.values())if(OPEN_LABELS.includes(spaces[a.sid].label)||spaces[a.sid].label===ID['卧室']){
+      const map=owners[a.floor];
+      let hasOneCell=false;
+      for(let y=a.minY;y<=a.maxY&&!hasOneCell;y++){let run=0;for(let x=a.minX;x<=a.maxX;x++)if(map[y*nx+x]===a.sid)run++;if(run===1)hasOneCell=true;}
+      for(let x=a.minX;x<=a.maxX&&!hasOneCell;x++){let run=0;for(let y=a.minY;y<=a.maxY;y++)if(map[y*nx+x]===a.sid)run++;if(run===1)hasOneCell=true;}
+      if(hasOneCell)thinNotchPenalty+=12;
+    }
     const score = areaPenalty * 40 + shapePenalty * 2 + exteriorPenalty * 20 +
-      traffic * 35 + routeCost*12 + adjacencyPenalty * 2 + (1 - wetAlignment) * 5 + openTraversal * 2 + stairDaylightPenalty * 12 + facadeCompetition * 8 + kitchenDining.penalty;
+      traffic * 35 + routeCost*12 + adjacencyPenalty * 2 + (1 - wetAlignment) * 5 + openTraversal * 2 + stairDaylightPenalty * 12 + facadeCompetition * 8 + kitchenDining.penalty + balconyPenalty + thinNotchPenalty;
     const functionalRelations=Functional.relations(candidate,doors);
     return { score:score+functionalRelations.penalty, reachable: access.accepted&&organization?.accepted!==false&&kitchenDining.accepted&&functionalRelations.accepted, access, doors, organization,kitchenDining,functionalRelations,areaReports: reports, relations: relationReports, wetAlignment,
       corridorFraction, openFraction, openTraversal, stairDaylight,
@@ -503,20 +524,21 @@
     if (!Number.isInteger(bedrooms) || bedrooms < 1 || bedrooms > 11 || !Number.isInteger(bathrooms) || bathrooms < 0 || bathrooms > 8)
       throw new Error('卧室数量须为1–11，卫生间数量须为0–8。');
     const rooms = [];
-    const bedrooms0=floorOptions.bedrooms0??0,living1=floorOptions.living1??0,utility1=floorOptions.utility1??0;
+    const flag=(v,fallback)=>v===-1?1:(v??fallback);
+    const bedrooms0=floorOptions.bedrooms0??0,living1=flag(floorOptions.living1,0),utility1=flag(floorOptions.utility1,0),utility0=flag(floorOptions.utility0,1),multi1=flag(floorOptions.multi1,1);
     if(!Number.isInteger(bedrooms0)||bedrooms0<0||bedrooms0>bedrooms)throw Error('一层卧室数量须为0至卧室总数；二层采用剩余数量。');
-    if(![living1,utility1].every(n=>Number.isInteger(n)&&n>=0&&n<=1))throw Error('二层客厅和家政用房须为0或1间。');
+    if(![living1,utility1,utility0,multi1].every(n=>Number.isInteger(n)&&n>=0&&n<=1))throw Error('一层家政、二层起居室、多功能室和二层家政用房须为0或1间。');
     if(!Array.isArray(balconyCounts)||balconyCounts.length!==2||balconyCounts.some(n=>!Number.isInteger(n)||n<0||n>4))throw Error('每层阳台数量须为0–4');
-    const add = (key, label, floor, targetArea, minArea, minWidth) => rooms.push({key,label:ID[label],floor,targetArea,minArea,minWidth});
-    add('entry','玄关',0,3,1.8,.9); add('living','客厅',0,30,12,2.4);
-    add('dining','餐厅',0,20,8,1.8); add('kitchen','厨房',0,12,5,1.5);
-    add('utility','家政空间',0,5,2,1.2);rooms.at(-1).functionalRole=floorOptions.utilityRole0||'service';
-    add('multi','多功能室',1,25,8,1.8);
-    if(living1)add('living-1','客厅',1,25,12,2.4);
-    if(utility1){add('utility-1','家政空间',1,5,2,1.2);rooms.at(-1).functionalRole=floorOptions.utilityRole1||'laundry';}
-    for(let f=0;f<2;f++)for(let i=0;i<balconyCounts[f];i++)add(i===0?`balcony-${f}`:`balcony-${f}-${i+1}`,'阳台',f,6,2,.9);
-    for(let i=0;i<bedrooms;i++) add(`bedroom-${i+1}`,'卧室',i<bedrooms0?0:1,16,9,BEDROOM_RULES.minWidth);
-    for(let i=0;i<bathrooms;i++) add(`bathroom-${i+1}`,'卫生间',i%2,5,3,1.2);
+    const add = (key, label, floor, targetArea, minArea, minWidth, programRole='core', swappableFloor=false) => rooms.push({key,label:ID[label],floor,targetArea,minArea,minWidth,programRole,swappableFloor});
+    add('entry','玄关',0,3,1.8,.9,'core'); add('living','客厅',0,30,12,2.4,'core');
+    add('dining','餐厅',0,20,8,1.8,'core'); add('kitchen','厨房',0,12,5,1.5,'core');
+    if(utility0){add('utility','家政空间',0,5,2,1.2,'adaptive',true);rooms.at(-1).functionalRole=floorOptions.utilityRole0||'service';}
+    if(multi1)add('multi','多功能室',1,25,8,1.8,'adaptive',false);
+    if(living1)add('living-1','客厅',1,25,12,2.4,'adaptive',false);
+    if(utility1){add('utility-1','家政空间',1,5,2,1.2,'adaptive',true);rooms.at(-1).functionalRole=floorOptions.utilityRole1||'laundry';}
+    for(let f=0;f<2;f++)for(let i=0;i<balconyCounts[f];i++)add(i===0?`balcony-${f}`:`balcony-${f}-${i+1}`,'阳台',f,6,2,.9,i===0&&f===1?'adaptive':'optional',false);
+    for(let i=0;i<bedrooms;i++) add(`bedroom-${i+1}`,'卧室',i<bedrooms0?0:1,16,9,BEDROOM_RULES.minWidth,'core',i>0);
+    for(let i=0;i<bathrooms;i++) add(`bathroom-${i+1}`,'卫生间',i%2,5,3,1.2,i===0?'core':'adaptive',i>0);
     return rooms;
   }
 
@@ -773,8 +795,8 @@
             }
           }
           // A real shared hall must have continuous width and connect distinct
-          // spaces. Isolated leftover pockets still cannot be renamed corridors.
-          if(block.every(i=>map[i]<0)&&program.some(r=>r.functionalRevision===Functional.REVISION)){
+          // spaces. Only fall back to shared-hall after private rooms also had a chance to absorb.
+          if(allowPrivate&&block.every(i=>map[i]<0)&&program.some(r=>r.functionalRevision===Functional.REVISION)){
             const w=Math.max(...xs)-Math.min(...xs)+1,h=Math.max(...ys)-Math.min(...ys)+1;
             const adjacentIds=new Set(block.flatMap(i=>neighbors(i,nx,ny,1).map(j=>map[j])).filter(id=>id>=0&&spaces[id].label!==7));
             if(block.length===w*h&&Math.min(w,h)>=width&&block.length*.09<=nx*ny*.09*.18&&adjacentIds.size>=2&&[...adjacentIds].some(id=>isTransit(spaces[id].label))){
@@ -863,7 +885,8 @@
       diagnostics.reportGraphIssue?.('activity-routing',candidate.organization.issues);if(diagnostics.examples.length<5)diagnostics.examples.push({stage:'activity-routing',issues:candidate.organization.issues});}
     if(candidate.organization.issues.some(issue=>issue.includes('无法容纳')))return null;
     let current=candidate;
-    for(let depth=0;depth<2;depth++){
+    const maxDepth=candidate.geometry?.guillotine?1:2;
+    for(let depth=0;depth<maxDepth;depth++){
       const choices=[],width=Math.round(candidate.corridorWidth/.3);
       for(const room of program.filter(r=>[ID['卧室'],ID['厨房'],ID['卫生间'],ID['家政空间']].includes(r.label))){
         const sid=current.spaces.find(s=>s.key===room.key)?.id,map=current.owners[room.floor];
@@ -885,7 +908,7 @@
       }
       choices.sort((a,b)=>b.priority-a.priority);
       let best=null,bestCost=Infinity;
-      for(const {room,strip} of choices.slice(0,10)){
+      for(const {room,strip} of choices.slice(0,6)){
         if(diagnostics)diagnostics.corridorTrials++;
         const trial={...current,spaces:current.spaces.map(s=>({...s})),floors:current.floors.map(g=>Int16Array.from(g)),owners:current.owners.map(g=>Int32Array.from(g)),routingEvidence:current.routingEvidence.map(e=>({...e,repairs:[...e.repairs]}))};
         const sid=trial.spaces.length;trial.spaces.push({id:sid,key:`${room.floor}:protected-corridor-${sid}`,floor:room.floor,label:ID['过道'],generated:true});
@@ -894,6 +917,7 @@
         trial.organization=Organization.evaluate(trial);
         const cost=trial.organization.unreachable.length*100+trial.organization.issues.filter(i=>i.includes('无法容纳')).length*100+trial.organization.corridorArea*.1+trial.organization.meanRouteLength;
         if(cost<bestCost&&trial.organization.unreachable.length<current.organization.unreachable.length){best=trial;bestCost=cost;
+          if(!trial.routingEvidence[room.floor])trial.routingEvidence[room.floor]={floor:room.floor,repairs:[]};
           trial.routingEvidence[room.floor].repairs.push({target:current.organization.unreachable.filter(t=>t.floor===room.floor).map(t=>t.key).join(', '),fromRoom:room.key,addedArea:strip.w*strip.h*.09,reason:'public-only-route-blocked-by-protected-activity; boundary-adjustment-restores-access'});}
       }
       if(!best)break;
@@ -946,11 +970,85 @@
     return current;
   }
 
+  function smoothShapes(candidate,preference,accepted){
+    let current=candidate;
+    const nx=current.nx,ny=current.owners[0].length/nx;
+    for(let step=0;step<6;step++){
+      const proposals=[];
+      for(let floor=0;floor<2;floor++){
+        const map=current.owners[floor],rooms=current.spaces.filter(s=>s.floor===floor&&s.label!==ID['楼梯间']&&map.includes(s.id));
+        const concaves=new Map(rooms.map(s=>[s.id,spaceShapeMetrics(map,nx,s.id).concaveCorners]));
+        for(const hall of rooms.filter(s=>s.label===6&&s.key.includes(':shared-hall-'))){
+          const hCells=Array.from(map).flatMap((v,i)=>v===hall.id?[i]:[]);
+          if(hCells.length*0.09>4.0)continue;
+          const adjIds=[...new Set(hCells.flatMap(i=>neighbors(i,nx,ny,1).map(j=>map[j])))].filter(id=>id>=0&&id!==hall.id);
+          const allPublicAdj=adjIds.length>0&&adjIds.every(id=>OPEN_LABELS.includes(current.spaces[id]?.label));
+          if(!allPublicAdj&&hCells.length*0.09>2.5)continue;
+          const adjOpen=adjIds.filter(id=>OPEN_LABELS.includes(current.spaces[id]?.label));
+          for(const rid of adjOpen.sort((a,b)=>(current.spaces[b].label===2?1:0)-(current.spaces[a].label===2?1:0))){
+            proposals.push({floor,donor:hall,receiver:current.spaces[rid],cells:hCells,gain:4});
+          }
+        }
+        for(const donor of rooms){
+          const faces=new Map();
+          for(let i=0;i<map.length;i++)if(map[i]===donor.id)for(const j of neighbors(i,nx,ny,1))if(map[j]>=0&&map[j]!==donor.id&&current.spaces[map[j]]?.label!==ID['楼梯间']){
+            const receiver=current.spaces[map[j]];
+            if(!concaves.get(donor.id)&&!concaves.get(receiver.id))continue;
+            const vertical=Math.abs(i-j)===1,direction=j-i,key=`${receiver.id}:${direction}:${vertical?i%nx:Math.floor(i/nx)}`;
+            if(!faces.has(key))faces.set(key,{receiver,items:[]});
+            faces.get(key).items.push({i,direction,position:vertical?Math.floor(i/nx):i%nx});
+          }
+          for(const {receiver,items} of faces.values()){
+            items.sort((a,b)=>a.position-b.position);
+            let start=0;
+            while(start<items.length){
+              let end=start+1;
+              while(end<items.length&&items[end].position===items[end-1].position+1)end++;
+              const run=items.slice(start,end);start=end;
+              for(const depth of [1,2]){
+                const cells=run.flatMap(face=>Array.from({length:depth},(_,k)=>{const i=face.i-k*face.direction;return Math.abs(face.direction)===1&&Math.floor(i/nx)!==Math.floor(face.i/nx)?-1:i;}));
+                if(!cells.every(i=>i>=0&&i<map.length&&map[i]===donor.id))continue;
+                const g=current.geometry;
+                if(donor.key==='entry'&&cells.some(i=>i%nx>=g.entryX&&i%nx<g.entryX+g.entryW&&Math.floor(i/nx)>=(g.entryY||0)&&Math.floor(i/nx)<(g.entryY||0)+g.entryH))continue;
+                const nextMap=Int32Array.from(map);
+                for(const i of cells)nextMap[i]=receiver.id;
+                const beforeConcave=concaves.get(donor.id)+concaves.get(receiver.id);
+                const dMetric=spaceShapeMetrics(nextMap,nx,donor.id),rMetric=spaceShapeMetrics(nextMap,nx,receiver.id);
+                const afterConcave=dMetric.concaveCorners+rMetric.concaveCorners;
+                if(afterConcave<beforeConcave&&!dMetric.pinch&&!rMetric.pinch){
+                  proposals.push({floor,donor,receiver,cells,gain:beforeConcave-afterConcave});
+                }
+              }
+            }
+          }
+        }
+      }
+      proposals.sort((a,b)=>b.gain-a.gain||a.cells.length-b.cells.length);
+      let best=null,bestScore=preference(current);
+      for(const move of proposals.slice(0,12)){
+        const trial={...current,organization:null,owners:current.owners.map(g=>Int32Array.from(g)),floors:current.floors.map(g=>Int16Array.from(g)),geometry:{...current.geometry}};
+        for(const i of move.cells){trial.owners[move.floor][i]=move.receiver.id;trial.floors[move.floor][i]=move.receiver.label;}
+        if(!accepted(trial))continue;
+        const score=preference(trial);
+        if(score<=bestScore+2){best=trial;bestScore=score;break;}
+      }
+      if(!best)break;current=best;
+    }
+    return current;
+  }
+
   // Joint moves alter room envelopes and circulation together; never relabel an
   // isolated strip as a usable room. All accepted moves retain activity/access.
   function coordinateCirculation(candidate,program){
     const enabled=program.some(r=>r.circulationRevision===Traffic.REVISION);
     if(!enabled)return candidate;
+    if(!candidate.spaces.some(s=>s.label===6&&s.key!=='1:stair-landing')){
+      candidate.geometry.circulationRevision=Traffic.REVISION;
+      candidate.geometry.actualAreaCoordination=Traffic.actualBudget(candidate,program);
+      delete candidate.geometry.actualAreaCoordination.program;
+      candidate.traffic=Traffic.evaluate(candidate,program);
+      return candidate;
+    }
     const clone=m=>({...m,floorSpaces:undefined,connections:undefined,organization:null,quality:null,owners:(m.owners||m.floorSpaces).map(g=>Int32Array.from(g)),floors:m.floors.map(g=>Int16Array.from(g)),spaces:m.spaces.map(s=>({...s})),geometry:{...(m.geometry||m.generation?.geometry)}});
     const compact=m=>{
       const used=new Set(m.owners.flatMap(g=>Array.from(g))),ids=new Map(),spaces=[];
@@ -961,7 +1059,7 @@
     const objective=m=>{const budget=Traffic.actualBudget(m,program),check=validateProgram(m,budget.program);return Traffic.evaluate(m,program).penalty+(budget.accepted?0:1000)+check.reports.reduce((s,r)=>s+areaDeviation(r,r.area)*2,0);};
     const feasible=m=>roomConnectivity(m)&&validateProgram(m,program).accepted&&validateAnchors(m).accepted&&assessCandidate(m).reachable;
     let current=clone(candidate);
-    for(let step=0;step<8;step++){
+    for(let step=0;step<4;step++){
       const proposals=[],before=objective(current);
       const add=(trial,move)=>{compact(trial);const score=objective(trial);if(score<before-.001)proposals.push({trial,move,score});};
       for(let floor=0;floor<2;floor++){
@@ -992,7 +1090,7 @@
         }
       }
       proposals.sort((a,b)=>a.score-b.score);let best=null;
-      for(const p of proposals.slice(0,30))if(feasible(p.trial)){best=p;break;}
+      for(const p of proposals.slice(0,8))if(feasible(p.trial)){best=p;break;}
       if(!best)break;
       best.trial.geometry.circulationAdjustments=[...(current.geometry.circulationAdjustments||[]),{...best.move,beforeCost:before,afterCost:best.score}];current=best.trial;
     }
@@ -1014,7 +1112,7 @@
     };
     const indices=(m,r)=>{const a=[];for(let y=r.y;y<r.y+r.h;y++)for(let x=r.x;x<r.x+r.w;x++){if(x<0||y<0||x>=m.nx||y>=m.ny)return null;a.push(y*m.nx+x);}return a;};
     let current=candidate;
-    for(let step=0;step<8;step++){
+    for(let step=0;step<4;step++){
       const before=score(current),proposals=[];let best=null,bestScore=before;
       const consider=(trial,move)=>{
         const counts=new Map();for(const map of trial.owners)for(const sid of map)counts.set(sid,(counts.get(sid)||0)+1);
@@ -1079,6 +1177,73 @@
     return current;
   }
 
+  function smoothShapes(candidate,preference,accepted){
+    let current=candidate;
+    const nx=current.nx,ny=current.owners[0].length/nx;
+    for(let step=0;step<6;step++){
+      const proposals=[];
+      for(let floor=0;floor<2;floor++){
+        const map=current.owners[floor],rooms=current.spaces.filter(s=>s.floor===floor&&s.label!==ID['楼梯间']&&map.includes(s.id));
+        const concaves=new Map(rooms.map(s=>[s.id,spaceShapeMetrics(map,nx,s.id).concaveCorners]));
+        for(const hall of rooms.filter(s=>s.label===6&&s.key.includes(':shared-hall-'))){
+          const hCells=Array.from(map).flatMap((v,i)=>v===hall.id?[i]:[]);
+          if(hCells.length*0.09>4.0)continue;
+          const adjIds=[...new Set(hCells.flatMap(i=>neighbors(i,nx,ny,1).map(j=>map[j])))].filter(id=>id>=0&&id!==hall.id);
+          const allPublicAdj=adjIds.length>0&&adjIds.every(id=>OPEN_LABELS.includes(current.spaces[id]?.label));
+          if(!allPublicAdj&&hCells.length*0.09>2.5)continue;
+          const adjOpen=adjIds.filter(id=>OPEN_LABELS.includes(current.spaces[id]?.label));
+          for(const rid of adjOpen.sort((a,b)=>(current.spaces[b].label===2?1:0)-(current.spaces[a].label===2?1:0))){
+            proposals.push({floor,donor:hall,receiver:current.spaces[rid],cells:hCells,gain:4});
+          }
+        }
+        for(const donor of rooms){
+          const faces=new Map();
+          for(let i=0;i<map.length;i++)if(map[i]===donor.id)for(const j of neighbors(i,nx,ny,1))if(map[j]>=0&&map[j]!==donor.id&&current.spaces[map[j]]?.label!==ID['楼梯间']){
+            const receiver=current.spaces[map[j]];
+            if(!concaves.get(donor.id)&&!concaves.get(receiver.id))continue;
+            const vertical=Math.abs(i-j)===1,direction=j-i,key=`${receiver.id}:${direction}:${vertical?i%nx:Math.floor(i/nx)}`;
+            if(!faces.has(key))faces.set(key,{receiver,items:[]});
+            faces.get(key).items.push({i,direction,position:vertical?Math.floor(i/nx):i%nx});
+          }
+          for(const {receiver,items} of faces.values()){
+            items.sort((a,b)=>a.position-b.position);
+            let start=0;
+            while(start<items.length){
+              let end=start+1;
+              while(end<items.length&&items[end].position===items[end-1].position+1)end++;
+              const run=items.slice(start,end);start=end;
+              for(const depth of [1,2]){
+                const cells=run.flatMap(face=>Array.from({length:depth},(_,k)=>{const i=face.i-k*face.direction;return Math.abs(face.direction)===1&&Math.floor(i/nx)!==Math.floor(face.i/nx)?-1:i;}));
+                if(!cells.every(i=>i>=0&&i<map.length&&map[i]===donor.id))continue;
+                const g=current.geometry;
+                if(donor.key==='entry'&&cells.some(i=>i%nx>=g.entryX&&i%nx<g.entryX+g.entryW&&Math.floor(i/nx)>=(g.entryY||0)&&Math.floor(i/nx)<(g.entryY||0)+g.entryH))continue;
+                const nextMap=Int32Array.from(map);
+                for(const i of cells)nextMap[i]=receiver.id;
+                const beforeConcave=concaves.get(donor.id)+concaves.get(receiver.id);
+                const dMetric=spaceShapeMetrics(nextMap,nx,donor.id),rMetric=spaceShapeMetrics(nextMap,nx,receiver.id);
+                const afterConcave=dMetric.concaveCorners+rMetric.concaveCorners;
+                if(afterConcave<beforeConcave&&!dMetric.pinch&&!rMetric.pinch){
+                  proposals.push({floor,donor,receiver,cells,gain:beforeConcave-afterConcave});
+                }
+              }
+            }
+          }
+        }
+      }
+      proposals.sort((a,b)=>b.gain-a.gain||a.cells.length-b.cells.length);
+      let best=null,bestScore=preference(current);
+      for(const move of proposals.slice(0,12)){
+        const trial={...current,organization:null,owners:current.owners.map(g=>Int32Array.from(g)),floors:current.floors.map(g=>Int16Array.from(g)),geometry:{...current.geometry}};
+        for(const i of move.cells){trial.owners[move.floor][i]=move.receiver.id;trial.floors[move.floor][i]=move.receiver.label;}
+        if(!accepted(trial))continue;
+        const score=preference(trial);
+        if(score<=bestScore+2){best=trial;bestScore=score;break;}
+      }
+      if(!best)break;current=best;
+    }
+    return current;
+  }
+
   function repairPublicIntegrity(candidate,program){
     let current=candidate;
     const cost=trial=>{const check=validateProgram(trial,program);return check.issues.length*1000+check.reports.reduce((sum,r)=>sum+(OPEN_LABELS.includes(trial.spaces[r.spaceId].label)?Math.max(0,r.shapeMetrics.concaveCorners-1)*10:0)+areaDeviation(r,r.area),0);};
@@ -1100,6 +1265,73 @@
           if(!roomConnectivity(trial))continue;
           const after=cost(trial);if(after<bestCost){trial.geometry={...current.geometry,integrityAdjustments:[...(current.geometry.integrityAdjustments||[]),{floor:room.floor,to:room.key,area:moved.length*.09,beforeCost:before,afterCost:after}]};best=trial;bestCost=after;}
         }
+      }
+      if(!best)break;current=best;
+    }
+    return current;
+  }
+
+  function smoothShapes(candidate,preference,accepted){
+    let current=candidate;
+    const nx=current.nx,ny=current.owners[0].length/nx;
+    for(let step=0;step<6;step++){
+      const proposals=[];
+      for(let floor=0;floor<2;floor++){
+        const map=current.owners[floor],rooms=current.spaces.filter(s=>s.floor===floor&&s.label!==ID['楼梯间']&&map.includes(s.id));
+        const concaves=new Map(rooms.map(s=>[s.id,spaceShapeMetrics(map,nx,s.id).concaveCorners]));
+        for(const hall of rooms.filter(s=>s.label===6&&s.key.includes(':shared-hall-'))){
+          const hCells=Array.from(map).flatMap((v,i)=>v===hall.id?[i]:[]);
+          if(hCells.length*0.09>4.0)continue;
+          const adjIds=[...new Set(hCells.flatMap(i=>neighbors(i,nx,ny,1).map(j=>map[j])))].filter(id=>id>=0&&id!==hall.id);
+          const allPublicAdj=adjIds.length>0&&adjIds.every(id=>OPEN_LABELS.includes(current.spaces[id]?.label));
+          if(!allPublicAdj&&hCells.length*0.09>2.5)continue;
+          const adjOpen=adjIds.filter(id=>OPEN_LABELS.includes(current.spaces[id]?.label));
+          for(const rid of adjOpen.sort((a,b)=>(current.spaces[b].label===2?1:0)-(current.spaces[a].label===2?1:0))){
+            proposals.push({floor,donor:hall,receiver:current.spaces[rid],cells:hCells,gain:4});
+          }
+        }
+        for(const donor of rooms){
+          const faces=new Map();
+          for(let i=0;i<map.length;i++)if(map[i]===donor.id)for(const j of neighbors(i,nx,ny,1))if(map[j]>=0&&map[j]!==donor.id&&current.spaces[map[j]]?.label!==ID['楼梯间']){
+            const receiver=current.spaces[map[j]];
+            if(!concaves.get(donor.id)&&!concaves.get(receiver.id))continue;
+            const vertical=Math.abs(i-j)===1,direction=j-i,key=`${receiver.id}:${direction}:${vertical?i%nx:Math.floor(i/nx)}`;
+            if(!faces.has(key))faces.set(key,{receiver,items:[]});
+            faces.get(key).items.push({i,direction,position:vertical?Math.floor(i/nx):i%nx});
+          }
+          for(const {receiver,items} of faces.values()){
+            items.sort((a,b)=>a.position-b.position);
+            let start=0;
+            while(start<items.length){
+              let end=start+1;
+              while(end<items.length&&items[end].position===items[end-1].position+1)end++;
+              const run=items.slice(start,end);start=end;
+              for(const depth of [1,2]){
+                const cells=run.flatMap(face=>Array.from({length:depth},(_,k)=>{const i=face.i-k*face.direction;return Math.abs(face.direction)===1&&Math.floor(i/nx)!==Math.floor(face.i/nx)?-1:i;}));
+                if(!cells.every(i=>i>=0&&i<map.length&&map[i]===donor.id))continue;
+                const g=current.geometry;
+                if(donor.key==='entry'&&cells.some(i=>i%nx>=g.entryX&&i%nx<g.entryX+g.entryW&&Math.floor(i/nx)>=(g.entryY||0)&&Math.floor(i/nx)<(g.entryY||0)+g.entryH))continue;
+                const nextMap=Int32Array.from(map);
+                for(const i of cells)nextMap[i]=receiver.id;
+                const beforeConcave=concaves.get(donor.id)+concaves.get(receiver.id);
+                const dMetric=spaceShapeMetrics(nextMap,nx,donor.id),rMetric=spaceShapeMetrics(nextMap,nx,receiver.id);
+                const afterConcave=dMetric.concaveCorners+rMetric.concaveCorners;
+                if(afterConcave<beforeConcave&&!dMetric.pinch&&!rMetric.pinch){
+                  proposals.push({floor,donor,receiver,cells,gain:beforeConcave-afterConcave});
+                }
+              }
+            }
+          }
+        }
+      }
+      proposals.sort((a,b)=>b.gain-a.gain||a.cells.length-b.cells.length);
+      let best=null,bestScore=preference(current);
+      for(const move of proposals.slice(0,12)){
+        const trial={...current,organization:null,owners:current.owners.map(g=>Int32Array.from(g)),floors:current.floors.map(g=>Int16Array.from(g)),geometry:{...current.geometry}};
+        for(const i of move.cells){trial.owners[move.floor][i]=move.receiver.id;trial.floors[move.floor][i]=move.receiver.label;}
+        if(!accepted(trial))continue;
+        const score=preference(trial);
+        if(score<=bestScore+2){best=trial;bestScore=score;break;}
       }
       if(!best)break;current=best;
     }
@@ -1133,7 +1365,7 @@
     return {stairX,stairY,stairW,stairH,entryX,entryY,entryW,entryH,stairEvidence:{revision:profile.revision,sourceSha256:profile.sourceSha256,trainingCaseCount:profile.trainingCaseCount,sourceCase:sample.case,templateMm:[stairW*300,stairH*300],sampleMode:sample.mode}};
   }
   function freePartitionCandidate(nx,ny,seed,index,program,corridorWidth,neuralPrior=null,influence=0,anchorMode=null,diagnostics=null,anchorOverride=null,refine=true,topologyPrior=null,skeletonMode=null){
-    if(refine&&(!anchorOverride||skeletonMode)&&index%12===0&&program.some(r=>r.circulationRevision===Traffic.REVISION)){
+    if(refine&&(!anchorOverride||skeletonMode)&&index%24===0&&program.some(r=>r.circulationRevision===Traffic.REVISION)){
       if(skeletonMode){
         const skelDemand=demandJointCandidate(nx,ny,seed,index,program,corridorWidth,anchorMode,diagnostics,skeletonMode,topologyPrior);
         if(skelDemand)return skelDemand;
@@ -1173,10 +1405,33 @@
     if(!plans){plans=JointPlanner.plan(program,nx,ny,q,profile);if(topologyDimensionCache.size>=8)topologyDimensionCache.delete(topologyDimensionCache.keys().next().value);topologyDimensionCache.set(key,plans);}
     const variants=[];
     const flips=skeletonMode?[[false,false],[true,false],[false,true],[true,true]]:[[false,false]];
+    const planTopoDist=(plan)=>{
+      if(!topologyPrior?.edgeMap)return 0;
+      const actual=new Set();
+      const {left,sh}=plan.spec;
+      for(let f=0;f<2;f++){
+        const rects=[...plan.floors[f].map(r=>({key:r.room.key,x:r.x,y:r.y,w:r.w,h:r.h})),{key:'stairs',x:0,y:ny-sh,w:left,h:sh}];
+        for(let i=0;i<rects.length;i++)for(let j=i+1;j<rects.length;j++){
+          const a=rects[i],b=rects[j];
+          const touch=((a.x+a.w===b.x||b.x+b.w===a.x)&&Math.min(a.y+a.h,b.y+b.h)>Math.max(a.y,b.y))||
+                      ((a.y+a.h===b.y||b.y+b.h===a.y)&&Math.min(a.x+a.w,b.x+b.w)>Math.max(a.x,b.x));
+          if(touch){const pk=a.key<b.key?`${f}:${a.key}:${b.key}`:`${f}:${b.key}:${a.key}`;actual.add(pk);}
+        }
+      }
+      let loss=0,wSum=0;
+      for(const [pk,edge] of topologyPrior.edgeMap.entries()){
+        const conf=Math.abs(edge.adjProb-0.5)*2;
+        if(conf<0.15)continue;
+        loss+=conf*Math.abs((actual.has(pk)?1:0)-edge.adjProb);
+        wSum+=conf;
+      }
+      return wSum>0?loss/wSum:0;
+    };
     for(const plan of plans){
       const entryRect=plan.floors[0].find(r=>r.room.key==='entry');
       if(!entryRect)continue;
       const {left,sh}=plan.spec;
+      const topoDist=planTopoDist(plan);
       for(const [fx,fy] of flips){
         const tx=(x,w)=>fx?nx-x-w:x, ty=(y,h)=>fy?ny-y-h:y;
         const sx=tx(0,left),sy=ty(ny-sh,sh),ex=tx(entryRect.x,entryRect.w),ey=ty(entryRect.y,entryRect.h);
@@ -1187,10 +1442,10 @@
           const touches=(ex===sx+left||sx===ex+entryRect.w)&&Math.min(ey+entryRect.h,sy+sh)>Math.max(ey,sy)||(ey===sy+sh||sy===ey+entryRect.h)&&Math.min(ex+entryRect.w,sx+left)>Math.max(ex,sx);
           skelDist=Math.abs(ecx-m.ecx)+Math.abs(ecy-m.ecy)+Math.abs(scx-m.scx)+Math.abs(scy-m.scy)+((skeletonMode.touchStairRate>0.5)!==touches?0.4:0);
         }
-        variants.push({plan,fx,fy,skelDist});
+        variants.push({plan,fx,fy,skelDist,topoDist});
       }
     }
-    if(skeletonMode)variants.sort((a,b)=>a.skelDist-b.skelDist||a.plan.score-b.plan.score);
+    if(skeletonMode||topologyPrior)variants.sort((a,b)=>(a.skelDist*1.5+a.topoDist*2.5)-(b.skelDist*1.5+b.topoDist*2.5)||a.plan.score-b.plan.score);
     for(let trial=0;trial<Math.min(12,variants.length);trial++){
       const pick=skeletonMode?variants[(trial+Math.floor(index/12))%Math.min(6,variants.length)]:variants[(((seed+Math.floor(index/12))>>>0)+trial)%variants.length];
       const {plan,fx,fy}=pick,{left,sh,spine,right,source}=plan.spec;
@@ -1484,7 +1739,7 @@
     return coordinateCirculation(candidate,program);
   }
   function freePartitionAttempt(nx,ny,seed,index,program,corridorWidth,neuralPrior=null,influence=0,anchorMode=null,diagnostics=null,anchorOverride=null,refine=true,upperVariant=0,pairedOverride=null,protectLiving=false,topologyPrior=null) {
-    let r=rng((seed+Math.imul(index+1,0x85EBCA6B))>>>0);const trees=[];
+    let r=rng((seed+Math.imul(index+1,0x85EBCA6B))>>>0);const trees=[];let gFloors=0;
     // Leave geometric packing slack: the budget is a final allocation goal, not
     // a demand that every initial rectangle consumes its full share before routing.
     const resourceProgram=program.some(room=>room.areaBudgetRevision)?program:null;
@@ -1500,8 +1755,9 @@
     const hubKey=index%2===0?'dining':'living',hub=program.find(room=>room.key===hubKey);
     const hubs=anchorMode==='public'&&index%3===2?[hub,program.find(room=>room.key===(hubKey==='dining'?'living':'dining'))]:[hub];
     const anchor=anchorOverride?.learned||sampleStairAnchor(nx,ny,anchorMode||'public',r);if(!anchor)return null;
-    const {stairW,stairH,entryW,entryH,entryY}=anchor;
+    const {stairW,stairH,entryW:rawEntryW,entryH:rawEntryH,entryY:rawEntryY}=anchor;
     let {stairX,stairY,entryX}=anchor;
+    let entryW=rawEntryW,entryH=rawEntryH,entryY=rawEntryY;
     const gap=0;
     const sideMinimum=Math.ceil(BEDROOM_RULES.minWidth/.3);
     const corePositions=Array.from({length:nx-stairW+1},(_,x)=>x).filter(x=>(x===0||x>=sideMinimum)&&(x+stairW===nx||nx-x-stairW>=sideMinimum));
@@ -1510,6 +1766,20 @@
     if(anchorOverride?.stairY!==undefined)stairY=anchorOverride.stairY;
     if(anchorOverride?.entryX!==undefined)entryX=anchorOverride.entryX;
     if(stairY+stairH>ny)return null;
+    // Eliminate 1-3 cell misalignment or wall-gap slivers around entry and stair when using Guillotine BSP.
+    if(index%3!==0&&anchorMode){
+      if(entryY>0&&entryY<=3)entryY=0;
+      if(entryX>0&&entryX<=3)entryX=0;else if(entryX+entryW<nx&&entryX+entryW>=nx-3)entryX=nx-entryW;
+      if(stairX>0&&stairX<=3)stairX=0;else if(stairX+stairW<nx&&stairX+stairW>=nx-3)stairX=nx-stairW;
+      if(stairY+stairH<ny&&stairY+stairH>=ny-3)stairY=ny-stairH;
+      if(Math.abs(entryX-stairX)<=4&&Math.abs((entryX+entryW)-(stairX+stairW))<=4){
+        const entryRoom=program.find(rm=>rm.key==='entry');
+        const targetEArea=entryRoom?entryRoom.targetArea:entryW*entryH*0.09;
+        const maxEArea=entryRoom?entryMaxArea(entryRoom,nx*ny*0.09):targetEArea;
+        entryX=stairX;entryW=stairW;
+        entryH=Math.max(4,Math.min(Math.floor(stairY)-entryY,Math.floor(Math.min(targetEArea,maxEArea)/(entryW*0.09)+1e-8)));
+      }
+    }
     const stair={key:'stairs',label:ID['楼梯间']};
     const divide=(node,axis,cut)=>{
       node.axis=axis;node.cut=cut;
@@ -1597,9 +1867,268 @@
         for(const rect of options)if(rect.x>=0&&rect.y>=0&&rect.x+rect.w<=nx&&rect.y+rect.h<=ny&&reserve(root,rect.x,rect.y,rect.w,rect.h,landing)){landingRect=rect;break;}
         if(!landingRect)return null;
       }
-      const rooms=program.filter(room=>room.floor===f),open=rooms.find(room=>room.key===(f===0?hubKey:'multi'));
-      // Spine-First BSP: carve a 1.2m (4-cell) unobstructed virtual circulation spine from entry / stair-landing
-      // so rooms placed on both sides can always be reached by routeAndFill without being trapped.
+      const rooms=program.filter(room=>room.floor===f),open=rooms.find(room=>room.key===(f===0?hubKey:'multi'))||rooms.find(room=>room.floor===f&&[ID['客厅'],ID['多功能室']].includes(room.label));
+      // Sliver-Free Full-Floor Guillotine BSP: recursively tessellate empty leaves so 100% of floor area
+      // is divided into clean rectangles with zero 0.3m leftover scraps.
+      const runGuillotine=()=>{
+        const toAssign=rooms.filter(rm=>rm.key!=='entry');
+        const usedKeys=new Set();
+        const items=[];
+        const kRoom=toAssign.find(rm=>rm.label===ID['厨房']),dRoom=toAssign.find(rm=>rm.label===ID['餐厅']);
+        if(kRoom&&dRoom){
+          usedKeys.add(kRoom.key);usedKeys.add(dRoom.key);
+          items.push({kind:'meal',kitchen:kRoom,dining:dRoom,rooms:[kRoom,dRoom],targetArea:kRoom.targetArea+dRoom.targetArea,minArea:kRoom.minArea+dRoom.minArea,maxArea:Math.min((kRoom.resourceMaxArea??99)+(dRoom.resourceMaxArea??99),nx*ny*0.09*0.28-0.1),minWidth:Math.max(kRoom.minWidth,dRoom.minWidth)});
+        }
+        const beds=toAssign.filter(rm=>rm.label===ID['卧室']);
+        const pubs=toAssign.filter(rm=>[ID['客厅'],ID['多功能室']].includes(rm.label));
+        const bals=toAssign.filter(rm=>rm.label===ID['阳台']);
+        for(const bal of bals){
+          const host=[...beds,...pubs].find(h=>!usedKeys.has(h.key));
+          if(host){
+            usedKeys.add(bal.key);usedKeys.add(host.key);
+            items.push({kind:'pair',primary:host,balcony:bal,rooms:[host,bal],targetArea:host.targetArea+bal.targetArea,minArea:host.minArea+bal.minArea,maxArea:(host.resourceMaxArea??99)+(bal.resourceMaxArea??99),minWidth:Math.max(host.minWidth,bal.minWidth)});
+          }
+        }
+        for(const rm of toAssign)if(!usedKeys.has(rm.key)){
+          items.push({kind:'single',room:rm,rooms:[rm],targetArea:rm.targetArea,minArea:rm.minArea,maxArea:rm.resourceMaxArea??99,minWidth:rm.minWidth});
+        }
+        const allLeaves=leaves(root).filter(n=>!n.room&&!n.virtualSpine&&Math.min(n.w,n.h)>=4).sort((a,b)=>(b.w*b.h)-(a.w*a.h));
+        if(!allLeaves.length)return false;
+        const touchesExt=rc=>rc.x===0||rc.y===0||rc.x+rc.w===nx||rc.y+rc.h===ny;
+        const touchesBox=(a,b)=>((a.x+a.w===b.x||b.x+b.w===a.x)&&Math.min(a.y+a.h,b.y+b.h)>Math.max(a.y,b.y))||((a.y+a.h===b.y||b.y+b.h===a.y)&&Math.min(a.x+a.w,b.x+b.w)>Math.max(a.x,b.x));
+        const hubAnchor=f===0?{x:entryX,y:entryY,w:entryW,h:entryH}:(landingRect||{x:stairX,y:stairY,w:stairW,h:stairH});
+        const needsExt=arr=>arr.some(x=>x.rooms.some(rm=>[ID['客厅'],ID['卧室'],ID['阳台'],ID['厨房'],ID['餐厅'],ID['卫生间'],ID['家政空间']].includes(rm.label)));
+        const itemNeedsExt=it=>needsExt([it]);
+        // Only unpack bedroom+balcony pairs if we actually have more >=5-cell leaves than items, or one pair for a 4-cell exterior leaf not touching landing.
+        const narrowExt=allLeaves.filter(l=>Math.min(l.w,l.h)<5&&touchesExt(l)&&!touchesBox(l,hubAnchor));
+        if(narrowExt.length){
+          const idx=items.findIndex(it=>it.kind==='pair');
+          if(idx>=0){
+            const [sp]=items.splice(idx,1);
+            for(const rm of sp.rooms)items.push({kind:'single',room:rm,rooms:[rm],targetArea:rm.targetArea,minArea:rm.minArea,maxArea:rm.resourceMaxArea??99,minWidth:rm.minWidth});
+          }
+        }
+        let usable=[...allLeaves];
+        while(usable.filter(l=>Math.min(l.w,l.h)>=5).length>items.length){
+          const idx=items.findIndex(it=>it.kind!=='single');
+          if(idx<0)break;
+          const [sp]=items.splice(idx,1);
+          for(const rm of sp.rooms)items.push({kind:'single',room:rm,rooms:[rm],targetArea:rm.targetArea,minArea:rm.minArea,maxArea:rm.resourceMaxArea??99,minWidth:rm.minWidth});
+        }
+        const relaxMax=it=>it.rooms.some(rm=>rm.label===ID['家政空间'])?Math.max(it.maxArea,14):it.maxArea;
+        const sumMin=arr=>arr.reduce((s,x)=>s+x.minArea,0);
+        const sumMax=arr=>arr.reduce((s,x)=>s+relaxMax(x),0);
+        const sumTgt=arr=>arr.reduce((s,x)=>s+x.targetArea,0);
+        const maxMinW=arr=>Math.max(...arr.map(x=>Math.ceil(x.minWidth/0.3-1e-9)));
+        const topoAffinity=(A,B)=>{
+          if(!topologyPrior?.edgeMap)return 0;
+          let bonus=0;
+          for(const a of A)for(const b of B)for(const ra of a.rooms)for(const rb of b.rooms){
+            const pk=ra.key<rb.key?`${f}:${ra.key}:${rb.key}`:`${f}:${rb.key}:${ra.key}`;
+            const p=topologyPrior.edgeMap.get(pk)?.adjProb;
+            if(p!==undefined&&p>0.6)bonus+=p;
+          }
+          return bonus;
+        };
+        const tryAssignBins=(orderLeaves,attempt=0)=>{
+          const workItems=attempt>=6?items.flatMap(it=>it.kind==='meal'?it.rooms.map(rm=>({kind:'single',room:rm,rooms:[rm],targetArea:rm.targetArea,minArea:rm.minArea,maxArea:rm.resourceMaxArea??99,minWidth:rm.minWidth})):[it]):items;
+          const bins=orderLeaves.map(leaf=>({leaf:{x:leaf.x,y:leaf.y,w:leaf.w,h:leaf.h},area:leaf.w*leaf.h*0.09,ext:touchesExt(leaf),items:[],usedTarget:0}));
+          const pool=[...workItems].sort((a,b)=>b.targetArea-a.targetArea);
+          const activeBins=[];
+          // 1) Assign narrow leaves (4 cells = 1.2m) to balcony if available, else leave small ones (<=9.5㎡) for circulation/absorption.
+          for(const bin of bins.filter(b=>Math.min(b.leaf.w,b.leaf.h)<5)){
+            const idx=pool.findIndex(it=>Math.min(bin.leaf.w,bin.leaf.h)*0.3+1e-8>=it.minWidth&&it.minArea<=bin.area+1e-8&&bin.area<=relaxMax(it)+1e-8&&(bin.ext||!itemNeedsExt(it)));
+            if(idx>=0){const [chosen]=pool.splice(idx,1);bin.items.push(chosen);bin.usedTarget+=chosen.targetArea;activeBins.push(bin);}
+            else if(bin.area>9.5)return null;
+          }
+          // 2) Assign interior bins (>=5 cells) to interior-capable items, or leave <=18㎡ for circulation.
+          for(const bin of bins.filter(b=>Math.min(b.leaf.w,b.leaf.h)>=5&&!b.ext)){
+            const idx=pool.findIndex(it=>!itemNeedsExt(it)&&Math.min(bin.leaf.w,bin.leaf.h)*0.3+1e-8>=it.minWidth&&it.minArea<=bin.area+1e-8&&bin.area<=relaxMax(it)+1e-8);
+            if(idx>=0){const [chosen]=pool.splice(idx,1);bin.items.push(chosen);bin.usedTarget+=chosen.targetArea;activeBins.push(bin);}
+            else if(bin.area>18)return null;
+          }
+          // 3) Assign remaining exterior bins (>=5 cells).
+          const extBins=bins.filter(b=>Math.min(b.leaf.w,b.leaf.h)>=5&&b.ext);
+          if(attempt>0)extBins.sort(()=>r()-0.5);
+          for(const bin of extBins){
+            const cands=pool.map((it,i)=>({it,i})).filter(({it})=>Math.min(bin.leaf.w,bin.leaf.h)*0.3+1e-8>=it.minWidth&&it.minArea<=bin.area+1e-8&&!(it.kind==='pair'&&Math.max(bin.leaf.w,bin.leaf.h)/Math.min(bin.leaf.w,bin.leaf.h)>=2.6&&bin.area>36));
+            if(!cands.length)return null;
+            cands.sort((a,b)=>{
+              const sa=(bin.leaf.y===0&&a.it.rooms.some(rm=>[ID['客厅'],ID['卧室']].includes(rm.label))?-4:0)+r()*(attempt>0?10:2);
+              const sb=(bin.leaf.y===0&&b.it.rooms.some(rm=>[ID['客厅'],ID['卧室']].includes(rm.label))?-4:0)+r()*(attempt>0?10:2);
+              return sa-sb;
+            });
+            const [chosen]=pool.splice(cands[0].i,1);
+            bin.items.push(chosen);bin.usedTarget+=chosen.targetArea;activeBins.push(bin);
+          }
+          for(const it of pool){
+            const cand=activeBins.filter(b=>(b.ext||!itemNeedsExt(it))&&Math.min(b.leaf.w,b.leaf.h)*0.3+1e-8>=it.minWidth&&sumMin(b.items)+it.minArea<=b.area+1e-8);
+            if(!cand.length)return null;
+            cand.sort((a,b)=>{
+              const isUtil=it.rooms.some(rm=>rm.label===ID['家政空间']);
+              const aFullLiving=(!isUtil&&a.leaf.h===ny&&a.items.length===1&&a.items[0].rooms.some(rm=>rm.label===ID['客厅']))?-20:0;
+              const bFullLiving=(!isUtil&&b.leaf.h===ny&&b.items.length===1&&b.items[0].rooms.some(rm=>rm.label===ID['客厅']))?-20:0;
+              const aServ=isUtil&&a.items.some(x=>x.rooms.some(rm=>[ID['厨房'],ID['餐厅'],ID['卫生间']].includes(rm.label)))?-25:0;
+              const bServ=isUtil&&b.items.some(x=>x.rooms.some(rm=>[ID['厨房'],ID['餐厅'],ID['卫生间']].includes(rm.label)))?-25:0;
+              return (aFullLiving+aServ-(a.area-a.usedTarget)+r()*(attempt>0?12:0))-(bFullLiving+bServ-(b.area-b.usedTarget)+r()*(attempt>0?12:0));
+            });
+            cand[0].items.push(it);cand[0].usedTarget+=it.targetArea;
+          }
+          // If a bin has excess area above sumMax (e.g. 13.5x11.4m), carve a clean 4-cell (1.2m) shared-hall strip along its hub-facing edge.
+          for(const b of activeBins){
+            if(sumMax(b.items)+1e-8<b.area){
+              const stripW=4;
+              const canY=b.leaf.h>stripW+6&&b.leaf.w*stripW*0.09<=14;
+              const canX=b.leaf.w>stripW+6&&stripW*b.leaf.h*0.09<=14;
+              let carved=false;
+              if(canY&&(b.area-b.leaf.w*stripW*0.09)<=sumMax(b.items)+1e-8){
+                const atLow=Math.abs(b.leaf.y-(hubAnchor.y+hubAnchor.h))<=Math.abs((b.leaf.y+b.leaf.h)-hubAnchor.y);
+                b.hallRect=atLow?{x:b.leaf.x,y:b.leaf.y,w:b.leaf.w,h:stripW}:{x:b.leaf.x,y:b.leaf.y+b.leaf.h-stripW,w:b.leaf.w,h:stripW};
+                b.leaf=atLow?{x:b.leaf.x,y:b.leaf.y+stripW,w:b.leaf.w,h:b.leaf.h-stripW}:{x:b.leaf.x,y:b.leaf.y,w:b.leaf.w,h:b.leaf.h-stripW};
+                b.area=b.leaf.w*b.leaf.h*0.09;carved=true;
+              }else if(canX&&(b.area-stripW*b.leaf.h*0.09)<=sumMax(b.items)+1e-8){
+                const atLow=Math.abs(b.leaf.x-(hubAnchor.x+hubAnchor.w))<=Math.abs((b.leaf.x+b.leaf.w)-hubAnchor.x);
+                b.hallRect=atLow?{x:b.leaf.x,y:b.leaf.y,w:stripW,h:b.leaf.h}:{x:b.leaf.x+b.leaf.w-stripW,y:b.leaf.y,w:stripW,h:b.leaf.h};
+                b.leaf=atLow?{x:b.leaf.x+stripW,y:b.leaf.y,w:b.leaf.w-stripW,h:b.leaf.h}:{x:b.leaf.x,y:b.leaf.y,w:b.leaf.w-stripW,h:b.leaf.h};
+                b.area=b.leaf.w*b.leaf.h*0.09;carved=true;
+              }
+              if(!carved||!touchesExt(b.leaf))return null;
+            }
+          }
+          return activeBins;
+        };
+        let bins=null;
+        for(let attempt=0;attempt<12&&!bins;attempt++)bins=tryAssignBins(usable,attempt);
+        if(!bins)return false;
+        const placedRects=[];
+        const splitPure=(rect,grp,depth=0)=>{
+          if(depth>16)return false;
+          const rectArea=rect.w*rect.h*0.09;
+          if(grp.length===1){
+            const it=grp[0];
+            if(rectArea+1e-8<it.minArea||rectArea>relaxMax(it)+1e-8)return false;
+            if(needsExt(grp)&&!touchesExt(rect))return false;
+            if(it.kind==='single'){
+              if(it.room.label===ID['卧室']&&Math.max(rect.w,rect.h)/Math.min(rect.w,rect.h)>BEDROOM_RULES.maxAspect+1e-8)return false;
+              if(!Functional.fits(it.room,rect.w,rect.h))return false;
+              if(MealGeometry&&[ID['厨房'],ID['餐厅']].includes(it.room.label)&&!MealGeometry.fits(it.room,rect.w,rect.h))return false;
+              placedRects.push({...rect,room:it.room});return true;
+            }
+            if(it.kind==='pair'){
+              for(const axis of (rect.x===0||rect.x+rect.w===nx?['x','y']:['y','x'])){
+                const full=axis==='x'?rect.w:rect.h,cross=axis==='x'?rect.h:rect.w;
+                const bMin=Math.max(Math.ceil(it.balcony.minWidth/0.3),Math.ceil(it.balcony.minArea/(cross*0.09)));
+                const bMax=Math.floor((it.balcony.resourceMaxArea??99)/(cross*0.09));
+                const pMin=Math.max(Math.ceil(it.primary.minWidth/0.3),Math.ceil(it.primary.minArea/(cross*0.09)));
+                const pMax=Math.floor((it.primary.resourceMaxArea??99)/(cross*0.09));
+                const lo=Math.max(bMin,full-pMax),hi=Math.min(full-pMin,bMax);
+                if(lo>hi)continue;
+                const cut=Math.max(lo,Math.min(hi,Math.round(full*it.balcony.targetArea/it.targetArea)));
+                const high=axis==='x'?rect.x!==0:rect.y!==0;
+                const c=high?full-cut:cut;
+                const r0=axis==='x'?{x:rect.x,y:rect.y,w:c,h:rect.h}:{x:rect.x,y:rect.y,w:rect.w,h:c};
+                const r1=axis==='x'?{x:rect.x+c,y:rect.y,w:rect.w-c,h:rect.h}:{x:rect.x,y:rect.y+c,w:rect.w,h:rect.h-c};
+                const pRect=high?r0:r1,bRect=high?r1:r0;
+                if(!touchesExt(pRect)||!touchesExt(bRect))continue;
+                if(it.primary.label===ID['卧室']&&Math.max(pRect.w,pRect.h)/Math.min(pRect.w,pRect.h)>BEDROOM_RULES.maxAspect+1e-8)continue;
+                placedRects.push({...r0,room:high?it.primary:it.balcony},{...r1,room:high?it.balcony:it.primary});
+                return true;
+              }
+              return false;
+            }
+            if(it.kind==='meal'){
+              const axis=rect.w>=rect.h?'x':'y',full=axis==='x'?rect.w:rect.h,cross=axis==='x'?rect.h:rect.w;
+              const kMin=Math.max(Math.ceil(it.kitchen.minWidth/0.3),Math.ceil(it.kitchen.minArea/(cross*0.09)));
+              const kMax=Math.floor((it.kitchen.resourceMaxArea??99)/(cross*0.09));
+              const dMin=Math.max(Math.ceil(it.dining.minWidth/0.3),Math.ceil(it.dining.minArea/(cross*0.09)));
+              const dMax=Math.floor((it.dining.resourceMaxArea??99)/(cross*0.09));
+              const lo=Math.max(kMin,full-dMax),hi=Math.min(full-dMin,kMax);
+              if(lo>hi)return false;
+              const cut=Math.max(lo,Math.min(hi,Math.round(full*it.kitchen.targetArea/it.targetArea)));
+              const kFirst=axis==='x'?(rect.x===0):(rect.y+rect.h!==ny);
+              const c=kFirst?cut:full-cut;
+              const r0=axis==='x'?{x:rect.x,y:rect.y,w:c,h:rect.h}:{x:rect.x,y:rect.y,w:rect.w,h:c};
+              const r1=axis==='x'?{x:rect.x+c,y:rect.y,w:rect.w-c,h:rect.h}:{x:rect.x,y:rect.y+c,w:rect.w,h:rect.h-c};
+              if(!touchesExt(r0)||!touchesExt(r1))return false;
+              const kRect=kFirst?r0:r1,dRect=kFirst?r1:r0;
+              if(!MealGeometry.fits(it.kitchen,kRect.w,kRect.h)||!MealGeometry.fits(it.dining,dRect.w,dRect.h))return false;
+              placedRects.push({...r0,room:kFirst?it.kitchen:it.dining},{...r1,room:kFirst?it.dining:it.kitchen});
+              return true;
+            }
+          }
+          const splits=[];
+          for(let trial=0;trial<4;trial++){
+            const shuffled=[...grp].sort(()=>r()-0.5);
+            const mid=Math.max(1,Math.min(shuffled.length-1,Math.floor(shuffled.length/2)+(trial%2)));
+            const A=shuffled.slice(0,mid),B=shuffled.slice(mid);
+            for(const axis of (rect.w>=rect.h?['x','y']:['y','x'])){
+              const L=axis==='x'?rect.w:rect.h,cross=axis==='x'?rect.h:rect.w;
+              const mwA=maxMinW(A),mwB=maxMinW(B);
+              if(cross<Math.max(mwA,mwB))continue;
+              const minA=Math.max(mwA,Math.ceil(sumMin(A)/(cross*0.09)));
+              const maxA=Math.floor(sumMax(A)/(cross*0.09));
+              const minB=Math.max(mwB,Math.ceil(sumMin(B)/(cross*0.09)));
+              const maxB=Math.floor(sumMax(B)/(cross*0.09));
+              const lo=Math.max(minA,L-maxB),hi=Math.min(L-minB,maxA);
+              if(lo>hi)continue;
+              const frac=sumTgt(A)/(sumTgt(A)+sumTgt(B));
+              const baseCut=Math.max(lo,Math.min(hi,Math.round(L*frac)));
+              const cutCands=new Set([baseCut,baseCut-1,baseCut+1,baseCut-2,baseCut+2,Math.round((lo+hi)/2),lo,hi,L-10,10]);
+              for(const cut of cutCands){
+                if(cut<lo||cut>hi)continue;
+                const r0=axis==='x'?{x:rect.x,y:rect.y,w:cut,h:rect.h}:{x:rect.x,y:rect.y,w:rect.w,h:cut};
+                const r1=axis==='x'?{x:rect.x+cut,y:rect.y,w:rect.w-cut,h:rect.h}:{x:rect.x,y:rect.y+cut,w:rect.w,h:rect.h-cut};
+                if((needsExt(A)&&!touchesExt(r0))||(needsExt(B)&&!touchesExt(r1)))continue;
+                const stairBox={x:stairX,y:stairY,w:stairW,h:stairH};
+                const isPubGrp=g=>g.some(x=>x.rooms.some(rm=>[ID['客厅'],ID['餐厅'],ID['多功能室']].includes(rm.label)));
+                const hubA=isPubGrp(A)&&(touchesBox(r0,hubAnchor)||touchesBox(r0,stairBox))?-8:0;
+                const hubB=isPubGrp(B)&&(touchesBox(r1,hubAnchor)||touchesBox(r1,stairBox))?-8:0;
+                const blockPen=(A.some(x=>x.rooms.some(rm=>rm.label===ID['卧室']))&&(touchesBox(r0,hubAnchor)||touchesBox(r0,stairBox))&&isPubGrp(B)&&!touchesBox(r1,hubAnchor)?8:0)+
+                  (B.some(x=>x.rooms.some(rm=>rm.label===ID['卧室']))&&(touchesBox(r1,hubAnchor)||touchesBox(r1,stairBox))&&isPubGrp(A)&&!touchesBox(r0,hubAnchor)?8:0);
+                const southA=axis==='y'&&A.some(x=>x.rooms.some(rm=>[ID['客厅'],ID['卧室']].includes(rm.label)))?-2:0;
+                const servGroup=grp=>grp.some(x=>x.rooms.some(rm=>rm.label===ID['家政空间']))&&grp.some(x=>x.rooms.some(rm=>[ID['厨房'],ID['餐厅'],ID['卫生间']].includes(rm.label)))?-5:0;
+                const aspectPen=Math.abs(Math.max(cut,cross)/Math.min(cut,cross)-1.3)+Math.abs(Math.max(L-cut,cross)/Math.min(L-cut,cross)-1.3);
+                const score=aspectPen+southA+hubA+hubB+blockPen+servGroup(A)+servGroup(B)+topoAffinity(A,B)+Math.abs(cut-baseCut)*0.15+r()*0.5;
+                splits.push({axis,cut,A,B,score});
+              }
+            }
+          }
+          splits.sort((a,b)=>a.score-b.score);
+          const seenSplits=new Set();
+          let tried=0;
+          for(const sp of splits){
+            const sig=`${sp.axis}:${sp.cut}:${sp.A.map(x=>x.rooms[0].key).sort().join(',')}`;
+            if(seenSplits.has(sig))continue;
+            seenSplits.add(sig);
+            if(++tried>8)break;
+            const startLen=placedRects.length;
+            const r0=sp.axis==='x'?{x:rect.x,y:rect.y,w:sp.cut,h:rect.h}:{x:rect.x,y:rect.y,w:rect.w,h:sp.cut};
+            const r1=sp.axis==='x'?{x:rect.x+sp.cut,y:rect.y,w:rect.w-sp.cut,h:rect.h}:{x:rect.x,y:rect.y+sp.cut,w:rect.w,h:rect.h-sp.cut};
+            if(splitPure(r0,sp.A,depth+1)&&splitPure(r1,sp.B,depth+1))return true;
+            placedRects.length=startLen;
+          }
+          return false;
+        };
+        for(const bin of bins)if(!splitPure(bin.leaf,bin.items))return false;
+        for(const pr of placedRects)if(!reserve(root,pr.x,pr.y,pr.w,pr.h,pr.room))return false;
+        let hallIdx=0;
+        for(const bin of bins)if(bin.hallRect){
+          const hr=bin.hallRect;
+          if(!reserve(root,hr.x,hr.y,hr.w,hr.h,{key:`${f}:shared-hall-g${hallIdx++}`,label:6,floor:f,generated:true}))return false;
+        }
+        for(const rem of leaves(root)){
+          if(!rem.room&&!rem.virtualSpine&&Math.min(rem.w,rem.h)>=4){
+            if(f===1&&landingRect&&touchesBox(rem,landingRect)){
+              rem.room={key:'1:stair-landing',label:ID['过道'],floor:1,generated:true};
+            }else{
+              rem.room={key:`${f}:shared-hall-g${hallIdx++}`,label:6,floor:f,generated:true};
+            }
+          }
+        }
+        return true;
+      };
+      if(index%3!==0&&runGuillotine()){gFloors++;continue;}
+      // Spine-First BSP fallback: carve a 1.2m (4-cell) unobstructed virtual circulation spine from entry / stair-landing
       const spineW=Math.round(corridorWidth/.3);
       const origin=f===0&&anchorMode?{x:entryX,y:entryY,w:entryW,h:entryH}:(landingRect||{x:stairX,y:stairY,w:stairW,h:stairH});
       const adjLeaves=leaves(root).filter(n=>!n.room&&!n.virtualSpine&&((n.w>=spineW&&n.h>=spineW+8)||(n.h>=spineW&&n.w>=spineW+8))&&(
@@ -1645,7 +2174,7 @@
         if(!chosen||!reserve(root,chosen.x,chosen.y,chosen.w,chosen.h,upperLiving))return null;
       }
       const deferServants=index%2===1;
-      if(!deferServants&&f===0&&hubKey==='dining'&&!reserveMeals(root,true))return null;
+      if(!deferServants&&f===0&&hubKey==='dining'&&!(reserveMeals(root,true)||reserveMeals(root,false)))return null;
       if(!deferServants&&f===0&&hubKey!=='dining'){
         const landingAfter=landingRect?.y===stairY+stairH?landingDepth:0,landingBefore=landingRect&&landingRect.y+landingRect.h===stairY?landingDepth:0;
         const minH=Math.ceil(open.minArea/(stairW*.09)),after=ny-stairY-stairH-landingAfter,before=stairY-(f===0&&anchorMode&&entryX<stairX+stairW&&entryX+entryW>stairX?entryY+entryH:0)-landingBefore;
@@ -1741,14 +2270,34 @@
             if(!touches)continue;
             const pk=rKey<pNode.room.key?`${room.floor}:${rKey}:${pNode.room.key}`:`${room.floor}:${pNode.room.key}:${rKey}`;
             const edge=topologyPrior.edgeMap.get(pk);
-            if(edge)score+=(0.5-edge.adjProb)*4;
+            if(edge)score+=(0.5-edge.adjProb)*14;
           }
           return score;
         };
+        if(topologyPrior?.edgeMap){
+          const placedRooms=leaves(root).filter(n=>n.room&&n.room.key);
+          const strongPlaced=placedRooms.filter(pNode=>{
+            const pk=rKey<pNode.room.key?`${room.floor}:${rKey}:${pNode.room.key}`:`${room.floor}:${pNode.room.key}:${rKey}`;
+            return (topologyPrior.edgeMap.get(pk)?.adjProb??0)>0.6;
+          });
+          if(strongPlaced.length){
+            const touchingStrong=choices.filter(node=>strongPlaced.some(pNode=>
+              (node.x===pNode.x+pNode.w||pNode.x===node.x+node.w)&&Math.min(node.y+node.h,pNode.y+pNode.h)>Math.max(node.y,pNode.y)||
+              (node.y===pNode.y+pNode.h||pNode.y===node.y+node.h)&&Math.min(node.x+node.w,pNode.x+pNode.w)>Math.max(node.x,pNode.x)
+            ));
+            if(touchingStrong.length)choices=touchingStrong;
+          }
+        }
         const isServant=[ID['厨房'],ID['卫生间'],ID['家政空间']].includes(room.label);
         const isServed=[ID['卧室'],ID['客厅'],ID['餐厅'],ID['多功能室']].includes(room.label)||room.key==='pair';
-        const solarCost=(x,y,w,h)=>isServed?(y===0?-3:0):isServant?(y===0?3:y+h===ny?-2:0):0;
-        if((prior||topologyPrior||isServed||isServant) && r()<Math.max(influence,topologyPrior?0.7:0.6))choices.sort((a,b)=>(topoCost(a)+solarCost(a.x,a.y,a.w,a.h)+energy(a.x+a.w/2,a.y+a.h/2))-(topoCost(b)+solarCost(b.x,b.y,b.w,b.h)+energy(b.x+b.w/2,b.y+b.h/2)));
+        const balconyCost=(x,y,w,h)=>{
+          if(room.label!==ID['阳台'])return 0;
+          const touchesBed=leaves(root).some(n=>n.room?.label===ID['卧室']&&(((n.x+n.w===x||x+w===n.x)&&Math.min(n.y+n.h,y+h)>Math.max(n.y,y))||((n.y+n.h===y||y+h===n.y)&&Math.min(n.x+n.w,x+w)>Math.max(n.x,x))));
+          const touchesPub=leaves(root).some(n=>n.room&&[ID['客厅'],ID['多功能室'],ID['餐厅']].includes(n.room.label)&&(((n.x+n.w===x||x+w===n.x)&&Math.min(n.y+n.h,y+h)>Math.max(n.y,y))||((n.y+n.h===y||y+h===n.y)&&Math.min(n.x+n.w,x+w)>Math.max(n.x,x))));
+          return (y===0?-4:y+h===ny?4:0)+(touchesBed?-5:touchesPub?-2:8);
+        };
+        const solarCost=(x,y,w,h)=>isServed?(y===0?-3:0):isServant?(y===0?3:y+h===ny?-2:0):balconyCost(x,y,w,h);
+        if((prior||topologyPrior||isServed||isServant||room.label===ID['阳台']) && r()<Math.max(influence,topologyPrior?0.85:0.6))choices.sort((a,b)=>(topoCost(a)+solarCost(a.x,a.y,a.w,a.h)+energy(a.x+a.w/2,a.y+a.h/2))-(topoCost(b)+solarCost(b.x,b.y,b.w,b.h)+energy(b.x+b.w/2,b.y+b.h/2)));
         for(const node of choices) {
           const min=Math.ceil(room.minWidth/.3-1e-9),minRem=5;
           const area=Math.max(room.minArea,room.targetArea*scale*(.92+r()*.18))/.09;
@@ -1802,6 +2351,13 @@
           const xFirst=r()<.5;
           const patchX=node.x+(xHigh?node.w-w:0),patchY=node.y+(yHigh?node.h-h:0);
           if((['entry','pair'].includes(room.key)||room.label===ID['阳台']||room.label===ID['卧室'])&&patchX>0&&patchY>0&&patchX+w<nx&&patchY+h<ny)continue;
+          if(room.key==='pair'){
+            const pAxis=patchX===0||patchX+w===nx?'x':'y',pFull=pAxis==='x'?w:h,pCross=pAxis==='x'?h:w;
+            const bMin=Math.max(Math.ceil(balcony.minWidth/.3),Math.ceil(balcony.minArea/(pCross*.09)));
+            const pMin=Math.max(Math.ceil(primary.minWidth/.3),Math.ceil(primary.minArea/(pCross*.09)),primary.label===ID['卧室']?Math.ceil(pCross/BEDROOM_RULES.maxAspect):0);
+            const pLower=Math.max(bMin,primary.label===ID['卧室']?pFull-Math.floor(pCross*BEDROOM_RULES.maxAspect):0);
+            if(pFull<bMin+pMin||pLower>pFull-pMin)continue;
+          }
           let patch=node;
           for(const axis of xFirst?['x','y']:['y','x']) {
             const size=axis==='x'?w:h,full=axis==='x'?patch.w:patch.h,high=axis==='x'?xHigh:yHigh;
@@ -1847,6 +2403,7 @@
       candidate.geometry.functionalRevision=Functional.REVISION;candidate.geometry.serviceEvidence=serviceEvidence;
       const record=stage=>{const check=Functional.evaluate(candidate,evaluationProgram);candidate.geometry.functionalStages=[...(candidate.geometry.functionalStages||[]),{stage,issues:check.issues,rooms:check.reports.map(r=>({key:r.key,area:r.area,aspect:r.aspect}))}];};
       const relaxed={...candidate,publicShapePolicy:'activity-verified',floors:floors.map(g=>Int16Array.from(g)),owners:owners.map(g=>Int32Array.from(g)),spaces:spaces.map(s=>({...s}))};
+      if(gFloors===2)candidate.geometry.guillotine=true;
       if(!routeAndFill(candidate,program)){candidate=relaxed;if(!routeAndFill(candidate,program)&&candidate.owners.some(map=>Array.from(map).some(id=>id<0))){if(diagnostics)diagnostics.rejectionChecks.fill++;return null;}}
       record('after-routing-and-fill');
       if(!validateProgram(candidate,evaluationProgram).accepted)candidate=repairPublicIntegrity(candidate,evaluationProgram);
@@ -1874,12 +2431,13 @@
     if(!accepted(candidate)){
       // Preserve a usable downstairs meal arrangement while locally resampling
       // upstairs, rather than throwing away both floors for one failed bedroom.
-      if(refine&&retryUpper&&upperVariant<3){if(diagnostics)diagnostics.upperRepartitions=(diagnostics.upperRepartitions||0)+1;return freePartitionAttempt(nx,ny,seed,index,evaluationProgram,corridorWidth,neuralPrior,influence,anchorMode,diagnostics,anchorOverride,refine,upperVariant+1,pairedOverride,protectLiving);}
+      if(refine&&retryUpper&&upperVariant<(gFloors===2?1:3)){if(diagnostics)diagnostics.upperRepartitions=(diagnostics.upperRepartitions||0)+1;return freePartitionAttempt(nx,ny,seed,index,evaluationProgram,corridorWidth,neuralPrior,influence,anchorMode,diagnostics,anchorOverride,refine,upperVariant+1,pairedOverride,protectLiving);}
       return null;
     }
     // Repartition sibling leaves locally; reject moves that break sizes, access or identities.
     const parents=node=>node.children?[node,...node.children.flatMap(parents)]:[];
-    for(let step=0;step<12;step++) {
+    const maxLocalMoves=gFloors===2?2:12;
+    for(let step=0;step<maxLocalMoves;step++) {
       const fixedKeys=anchorMode?['stairs','entry',...(anchorMode==='public'?hubs.map(s=>s.key):[])]:['stairs'];
       const choices=trees.flatMap(parents).filter(node=>node.children.every(child=>!child.children&&!fixedKeys.includes(child.room?.key))&&node.children[0].room?.key!==node.children[1].room?.key);
       if(!choices.length)break;
@@ -1893,6 +2451,7 @@
     }
     if(refine){
       candidate=rebalancePublic(candidate,evaluationProgram,preference,accepted);
+      candidate=smoothShapes(candidate,preference,accepted);
       const axial=entryX===stairX;
       const nearby=corePositions.filter(x=>x!==stairX).sort((a,b)=>Math.abs(a-stairX)-Math.abs(b-stairX)).slice(0,2);
       const shifts=[...nearby.map(x=>({stairX:x,...(axial?{entryX:x}:{})})),
@@ -2005,8 +2564,13 @@
       return edges;
     };
     const pool=candidates.filter(candidate=>candidate.quality.score<=candidates[0].quality.score*1.3+10).map(candidate=>({candidate,edges:contacts(candidate)}));
+    const isFree=c=>!c.geometry?.strategy||c.geometry.strategy==='free-bsp-local';
     const selected=[pool.shift()];
     const distance=(a,b)=>1-[...a.edges].filter(edge=>b.edges.has(edge)).length/new Set([...a.edges,...b.edges]).size;
+    if(!isFree(selected[0].candidate)){
+      const freeIdx=pool.findIndex(item=>isFree(item.candidate));
+      if(freeIdx>=0)selected.push(pool.splice(freeIdx,1)[0]);
+    }
     while(selected.length<4&&pool.length) {
       const best=pool.findIndex(item=>selected.every(previous=>distance(item,previous)>.20));
       if(best<0)break;
@@ -2019,6 +2583,8 @@
     if(!models.length)return [];
     const sorted=[...models].sort((a,b)=>a.generation.score-b.generation.score);
     const eligible=sorted.filter(m=>m.generation.score<=sorted[0].generation.score*1.35+15);
+    const isFreeBsp=m=>(m.generation?.geometry?.strategy||m.generation?.strategy)==='free-bsp-local';
+    const eligibleFree=eligible.filter(isFreeBsp);
     const signature=m=>{
       const edges=new Map();
       for(const e of m.connections){const labels=[m.spaces[e.a].label,m.spaces[e.b].label].sort((a,b)=>a-b),key=`${e.floor}:${labels.join(':')}`;edges.set(key,(edges.get(key)||0)+1);}
@@ -2037,6 +2603,16 @@
       (hasSkeleton&&(anchorSig(a)!==anchorSig(b)||a.anchorValidation.mode!==b.anchorValidation.mode))
     );
     const selected=[eligible[0]];
+    // Reserve up to 2 slots for distinct free-bsp-local schemes within comparable quality before structured bands fill the rest.
+    const freeCap=Math.min(limit,2+(isFreeBsp(selected[0])?1:0));
+    for(const model of eligibleFree){
+      if(selected.filter(isFreeBsp).length>=freeCap||selected.length>=limit)break;
+      if(!selected.includes(model)&&selected.every(s=>!sameGrid(s,model)&&(!hasSkeleton||anchorSig(s)!==anchorSig(model)||s.anchorValidation.mode!==model.anchorValidation.mode)))selected.push(model);
+    }
+    for(const model of eligibleFree){
+      if(selected.filter(isFreeBsp).length>=freeCap||selected.length>=limit)break;
+      if(!selected.includes(model)&&selected.every(s=>different(s,model)))selected.push(model);
+    }
     // First preserve real entrance/stair relations, then distinct skeleton/anchor configurations and circulation alternatives.
     for(const relation of [...new Set(eligible.map(m=>m.anchorValidation.relation))]){
       const model=eligible.find(m=>m.anchorValidation.relation===relation&&!selected.some(s=>sameGrid(s,m)));
@@ -2068,9 +2644,9 @@
     if(roomProgram) {
       if(!Array.isArray(roomProgram)||!roomProgram.length || roomProgram.length>30 || new Set(roomProgram.map(room=>room.key)).size!==roomProgram.length ||
         roomProgram.some(room=>typeof room.key!=='string'||!Number.isInteger(room.label)||!LABELS[room.label]||![0,1].includes(room.floor)||![room.targetArea,room.minArea,room.minWidth].every(n=>Number.isFinite(n)&&n>0)||room.targetArea<room.minArea)) throw new Error('房间清单无效：目标面积不得小于最小面积，面积和宽度须为正数。');
-      const required=createRoomProgram(1,0,[0,0]).filter(room=>room.label!==ID['卧室']);
-      if(required.some(room=>!roomProgram.some(p=>p.key===room.key&&p.label===room.label&&p.floor===room.floor)) || !roomProgram.some(room=>room.label===ID['卧室'])) throw new Error('房间清单缺少基本功能或卧室。');
-      const optional=room=>room.label===ID['卧室']&&/^bedroom-\d+$/.test(room.key)||room.label===ID['卫生间']&&/^bathroom-\d+$/.test(room.key)||room.label===ID['阳台']&&new RegExp(`^balcony-${room.floor}(?:-[2-4])?$`).test(room.key)||room.floor===1&&(room.key==='living-1'&&room.label===ID['客厅']||room.key==='utility-1'&&room.label===ID['家政空间']);
+      const required=createRoomProgram(1,0,[0,0],{utility0:0,multi1:0}).filter(room=>room.label!==ID['卧室']);
+      if(required.some(room=>!roomProgram.some(p=>p.key===room.key&&p.label===room.label&&p.floor===room.floor)) || !roomProgram.some(room=>room.label===ID['卧室']) || !roomProgram.some(room=>room.floor===1&&[ID['客厅'],ID['多功能室']].includes(room.label))) throw new Error('房间清单缺少基本功能或卧室。');
+      const optional=room=>room.label===ID['卧室']&&/^bedroom-\d+$/.test(room.key)||room.label===ID['卫生间']&&/^bathroom-\d+$/.test(room.key)||room.label===ID['阳台']&&new RegExp(`^balcony-${room.floor}(?:-[2-4])?$`).test(room.key)||(room.floor===0&&room.key==='utility'&&room.label===ID['家政空间'])||room.floor===1&&(room.key==='living-1'&&room.label===ID['客厅']||room.key==='utility-1'&&room.label===ID['家政空间']||room.key==='multi'&&room.label===ID['多功能室']);
       if(roomProgram.some(room=>!required.some(base=>base.key===room.key) && !optional(room)))throw new Error('房间清单包含不支持的功能或标识');
       for(let f=0;f<2;f++) {
         const minimum=roomProgram.filter(room=>room.floor===f).reduce((sum,room)=>sum+room.minArea,0)+3.24;
@@ -2149,14 +2725,15 @@
             const xs=cells.map(i=>i%nx),ys=cells.map(i=>Math.floor(i/nx));
             const lw=Math.max(...xs)-Math.min(...xs)+1,lh=Math.max(...ys)-Math.min(...ys)+1;
             const asp=Math.max(lw,lh)/Math.min(lw,lh);
-            if(asp>2.0)livingPenalty+=18*(asp-2.0);
+            if(asp>1.85)livingPenalty+=18*(asp-1.85);
+            if((lh>=ny-1&&lw<nx*0.6)||(lw>=nx-1&&lh<ny*0.6))livingPenalty+=28;
           }
         }
         if(livingArea>0&&candidate.organization?.publicTrafficArea){
           const ratio=candidate.organization.publicTrafficArea/livingArea;
           if(ratio>0.4)livingPenalty+=25*(ratio-0.4);
         }
-        result.quality.score+=influence*50*result.quality.neuralEnergy+(topologyPrior?45*result.quality.topologyEnergy:0)+livingPenalty;
+        result.quality.score+=influence*50*result.quality.neuralEnergy+(topologyPrior?80*result.quality.topologyEnergy:0)+livingPenalty;
         candidate.quality = result.quality; candidate.repairs = result.repairs; candidate.index = index; candidates.push(candidate);
         if(onFirstLayout&&!firstLayoutSent){const model=validatedModel(candidate);if(model){firstLayoutSent=true;onFirstLayout(model,index+1,budget);}}
       }
@@ -2215,13 +2792,13 @@
         let model;
         try{model=buildLayout({...options,topologyPrior:topo,seed:(options.seed??123)+t*7919,anchorMode:mode,learnedMode:learned.find(item=>item.id===mode),skeletonMode:skeletonModes.find(item=>item.id===mode),candidateBudget:subShare,onCandidateProgress:(done,total)=>options.onCandidateProgress?.(mode,done,total),onFirstLayout:options.onLayout?(first,done)=>{
           const chosen=selectPortfolio([...pool,first]);
-          options.onLayout(chosen,{policy:'all-anchor-modes',budget,partial:true,validCandidateCount:searches.reduce((sum,s)=>sum+s.validCandidateCount,0)+first.generation.validCandidateCount,selectedCount:chosen.length,searches:[...searches,{mode,budget:subShare,topologyId:topo?.id,completedCandidates:done,validCandidateCount:first.generation.validCandidateCount,status:'running'}]});
+          if(chosen.length&&chosen[0].generation.score<240)options.onLayout(chosen,{policy:'all-anchor-modes',budget,partial:true,validCandidateCount:searches.reduce((sum,s)=>sum+s.validCandidateCount,0)+first.generation.validCandidateCount,selectedCount:chosen.length,searches:[...searches,{mode,budget:subShare,topologyId:topo?.id,completedCandidates:done,validCandidateCount:first.generation.validCandidateCount,status:'running'}]});
         }:null});}
         catch(e){if(!e.message.startsWith('当前')||!e.message.includes('个候选内未找到'))throw e;
           searches.push({mode,budget:subShare,topologyId:topo?.id,validCandidateCount:0,status:'not_found',diagnostics:e.diagnostics});continue;}
         searches.push({mode,budget:subShare,topologyId:topo?.id,validCandidateCount:model.generation.validCandidateCount,status:'found',diagnostics:model.generation.diagnostics});
         representatives.push(model);pool.push(model,...(model.alternatives||[]));
-        if(options.onLayout){const chosen=selectPortfolio(pool);options.onLayout(chosen,{policy:'all-anchor-modes',budget,partial:true,validCandidateCount:searches.reduce((sum,s)=>sum+s.validCandidateCount,0),selectedCount:chosen.length,searches:[...searches]});}
+        if(options.onLayout){const chosen=selectPortfolio(pool);if(chosen.length&&chosen[0].generation.score<240)options.onLayout(chosen,{policy:'all-anchor-modes',budget,partial:true,validCandidateCount:searches.reduce((sum,s)=>sum+s.validCandidateCount,0),selectedCount:chosen.length,searches:[...searches]});}
       }
     }
     if(!representatives.length){const error=new Error(`当前总预算${budget}个候选内，各布局模式均未找到合格方案。请增加预算、换种子或调整尺寸与房间数量。`);error.searchSummary={policy:'all-anchor-modes',budget,validCandidateCount:0,selectedCount:0,searches};throw error;}

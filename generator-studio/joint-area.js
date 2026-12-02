@@ -48,7 +48,8 @@
       // single strip can span its full long side. Allow one such rounding strip,
       // bounded by the existing 1.8 aspect rule, rather than producing thin slivers.
       if(r.label===4)maximum+=.3*Math.sqrt(maximum*1.8);
-      if(r.key==='entry')maximum=Math.min(maximum,Math.max(12,fp*.12));
+      if(r.key==='entry')maximum=Math.min(maximum,fp<=115?Math.max(8.5,fp*.09):Math.max(12,fp*.12));
+      if(r.label===9)maximum=Math.min(maximum,fp<=115?Math.max(9.0,fp*.10):Math.max(10,fp*.12));
       if(r.label===5||r.label===8)maximum=Math.min(maximum,r.label===5?16:14);
       const functional=Functional.evidence(r,fp).stats?.metrics;
       if(r.functionalRevision===Functional.REVISION&&functional){
@@ -64,7 +65,7 @@
     });
     const floors=[0,1].map(floor=>{
       const indices=rooms.flatMap((r,i)=>r.floor===floor?[i]:[]),rs=indices.map(i=>rooms[i]);
-      const stair=options.stairArea??Math.max(3.24,profile.floor_reserved_fractions[`${floor+1}:stairs`].median*fp);
+      const stair=options.stairAreas?.[floor]??options.stairArea??Math.max(3.24,profile.floor_reserved_fractions[`${floor+1}:stairs`].median*fp);
       const passage=options.corridorAreas?.[floor]??Math.max(floor===1?4.32:0,profile.floor_reserved_fractions[`${floor+1}:corridor`].median*fp);
       const available=fp-stair-passage;
       let targets;

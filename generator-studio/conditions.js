@@ -1,6 +1,6 @@
 (function(root){
   'use strict';
-  const DEFAULTS={length:10800,width:10800,bedrooms:3,bedrooms0:1,living1:1,utility1:1,bathrooms:2,balconies0:-1,balconies1:-1,seed:123,budget:2400};
+  const DEFAULTS={length:10800,width:10800,bedrooms:3,bedrooms0:1,living1:-1,utility0:-1,utility1:-1,multi1:-1,utilityRole0:'service',utilityRole1:'laundry',bathrooms:2,balconies0:-1,balconies1:-1,seed:123,budget:2400};
   const keys=Object.keys(DEFAULTS);
   const num=s=>/^\d+(?:\.\d+)?$/.test(s)?Number(s):({'零':0,'一':1,'两':2,'二':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9,'十':10,'十一':11}[s]);
   function validate(patch) {
@@ -13,7 +13,7 @@
       if(['length','width'].includes(k)&&(!Number.isSafeInteger(v)||v<=0||v%300))throw Error('长宽须为300 mm的正整数倍。');
       if((k==='bedrooms'&&(v<1||v>11))||(k==='bathrooms'&&(v<1||v>8)))throw Error('工作台支持1–11间卧室、1–8间卫生间。');
       if(k==='bedrooms0'&&(v<0||v>11))throw Error('一层卧室数量须为0–11间。');
-      if(['living1','utility1'].includes(k)&&(v<0||v>1))throw Error('二层客厅和家政用房须为0或1间。');
+      if(['living1','utility0','utility1','multi1'].includes(k)&&(v < -1||v>1))throw Error('一层家政、二层起居室、多功能室和二层家政用房须为-1（自动）、0或1。');
       if(['balconies0','balconies1'].includes(k)&&(v< -1||v>4))throw Error('每层阳台支持0–4个；-1表示采用训练集统计默认值');
       if(k==='seed'&&(v<0||v>4294967295))throw Error('种子须为 0–4294967295 的整数');
       if(k==='budget'&&(v<1||v>4800))throw Error('搜索预算须为 1–4800 的整数');
@@ -30,7 +30,7 @@
       const bedroom=new RegExp('(?:卧室\\s*(?:数量)?\\s*(?:改为|改成|为|是|=|：|:)?\\s*'+n+'\\s*(?:个|间)?|'+n+'\\s*(?:个|间)?\\s*卧室)');
       rest=rest.replace(bedroom,(m,a,b)=>{if(lower)patch.bedrooms0=num(a||b);else upperBedrooms=num(a||b);recognized=true;return '';});
       rest=rest.replace(/(?:不要|不需要|取消|去掉|不设)\s*卧室/g,()=>{if(lower)patch.bedrooms0=0;else upperBedrooms=0;recognized=true;return '';});
-      if(!lower)for(const [key,term] of [['living1','客厅'],['utility1','家政用房|家政空间|家政间|家政房|家政']]){
+      if(!lower)for(const [key,term] of [['living1','起居室|客厅'],['utility1','家政用房|家政空间|家政间|家政房|家政']]){
         rest=rest.replace(new RegExp('(?:不要|不需要|取消|去掉|不设)\\s*(?:'+term+')'),()=>{patch[key]=0;recognized=true;return '';});
         rest=rest.replace(new RegExp('(?:'+term+')\\s*(?:数量)?\\s*(?:改为|改成|为|是|=|：|:)?\\s*'+n+'\\s*(?:个|间)?|'+n+'\\s*(?:个|间)?\\s*(?:'+term+')'),(m,a,b)=>{patch[key]=num(a||b);recognized=true;return '';});
         rest=rest.replace(new RegExp('(?:'+term+')'),()=>{patch[key]=/^\s*(?:不要|不需要|取消|去掉|不设)/.test(description)&&!/(?:但|仍|保留)/.test(description)?0:1;recognized=true;return '';});

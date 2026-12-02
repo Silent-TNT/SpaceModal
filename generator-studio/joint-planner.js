@@ -12,12 +12,14 @@
     const templates=[...new Map(stairProfile.observations.map(o=>[o.stair.slice(2).join(':'),o])).values()];
     const specs=[];
     for(const source of templates){const [left,sh]=source.stair.slice(2);
-      for(let spine=8;spine<=14;spine++){
+      for(let spine=8;spine<=Math.min(nx-16,16);spine++){
         const right=nx-left-spine,rule=Organization.ACTIVITY_RULES[main[0].label],short=Math.min(rule.w,rule.h),long=Math.max(rule.w,rule.h),branch=Math.max(0,short+q-spine);
         if(right-branch<5||left<8||ny-sh-q<8)continue;
-        if(main.some((r,f)=>!Rules.rectangle(r,spine,f&&r.label===10?ny-sh-q:ny,fp)))continue;
+        const canFull=main.every((r,f)=>Rules.rectangle(r,spine,f&&r.label===10?ny-sh-q:ny,fp));
+        const canSplit=main.every((r,f)=>{const maxH=f&&r.label===10?ny-sh-q:ny;for(let h=8;h<=maxH;h++)if(Rules.rectangle(r,spine,h,fp))return true;return false;});
+        if(!canFull&&!canSplit)continue;
         specs.push({left,sh,spine,right,branch,minimumTail:branch?long+q:0,source,
-          score:sum(main.map(r=>deviation(r,spine*ny*.09)))+Math.abs(left-right)/nx});
+          score:(canFull?sum(main.map(r=>deviation(r,spine*ny*.09))):1+sum(main.map(r=>Math.abs(spine-Math.sqrt(r.targetArea/.09))/nx)))+Math.abs(left-right)/nx});
       }
     }
     specs.sort((a,b)=>a.score-b.score);
@@ -84,51 +86,79 @@
     function floorPlans(floor,spec){
       if(floor===1&&main[1].label===10)return upperWithoutLiving(spec);
       const {left,sh,spine,right,branch,minimumTail}=spec,leftHeight=ny-sh-(floor?q:0),others=program.filter(r=>r.floor===floor&&r!==main[floor]);
-      const assignments=[];
-      // Assignment beam depends on the requested functions, never fixed room keys.
-      let beam=[{groups:[[],[],[]],targets:[0,0,0]}];
-      const expected=[left*leftHeight*.09,right*(ny-minimumTail)*.09,(right-branch)*minimumTail*.09];
-      for(const room of [...others].sort((a,b)=>Number(b.key==='entry')-Number(a.key==='entry')||b.targetArea-a.targetArea)){
-        const next=[];
-        for(const state of beam)for(let group=0;group<3;group++){
-          if(room.key==='entry'&&group!==1||floor===0&&[2,3].includes(room.label)&&group!==0||!branch&&group===2)continue;
-          const groups=state.groups.map(a=>[...a]);groups[group].push(room);const targets=[...state.targets];targets[group]+=room.targetArea;
-          const score=sum(targets.map((a,i)=>Math.max(0,a-expected[i])/Math.max(1,expected[i])));
-          next.push({groups,targets,score});
+      const splitPlans=[],fullPlans=[];
+      const solve=(targetPlans,pool,mainH,backRoom)=>{
+        const assignments=[];
+        let beam=[{groups:[[],[],[]],targets:[0,0,0]}];
+        const expected=[left*leftHeight*.09,right*(ny-minimumTail)*.09,(right-branch)*minimumTail*.09];
+        for(const room of [...pool].sort((a,b)=>Number(b.key==='entry')-Number(a.key==='entry')||b.targetArea-a.targetArea)){
+          const next=[];
+          for(const state of beam)for(let group=0;group<3;group++){
+            if(room.key==='entry'&&group!==1||floor===0&&[2,3].includes(room.label)&&group!==0||!branch&&group===2)continue;
+            const groups=state.groups.map(a=>[...a]);groups[group].push(room);const targets=[...state.targets];targets[group]+=room.targetArea;
+            const score=sum(targets.map((a,i)=>Math.max(0,a-expected[i])/Math.max(1,expected[i])));
+            next.push({groups,targets,score});
+          }
+          beam=next.sort((a,b)=>a.score-b.score).slice(0,512);
         }
-        beam=next.sort((a,b)=>a.score-b.score).slice(0,512);
-      }
-      const feasible=(rooms,w,h)=>rooms.length&&sum(rooms.map(r=>Rules.bounds(r,fp).minimum))<=w*h*.09+1e-8&&sum(rooms.map(r=>Rules.bounds(r,fp).maximum))+1e-8>=w*h*.09;
-      for(const state of beam){const [a,b,c]=state.groups;
-        if(!feasible(a,left,leftHeight))continue;
-        for(let tail=minimumTail;tail<ny;tail++){
-          if(!branch&&tail>0)break;
-          if(!feasible(b,right,ny-tail)||branch&&!feasible(c,right-branch,tail))continue;
-          const area=(spine*ny+branch*tail)*.09;
-          if(!Rules.rectangle(main[floor],spine+branch,ny,fp,{area,activity:false}))continue;
-          keep(assignments,{groups:state.groups,tail,score:sum([left*leftHeight*.09,right*(ny-tail)*.09,(right-branch)*tail*.09].map((a,i)=>Math.abs(a-state.targets[i])/Math.max(1,a)))+deviation(main[floor],area)},32);
+        const feasible=(rooms,w,h)=>rooms.length&&sum(rooms.map(r=>Rules.bounds(r,fp).minimum))<=w*h*.09+1e-8&&sum(rooms.map(r=>Rules.bounds(r,fp).maximum))+1e-8>=w*h*.09;
+        for(const state of beam){const [a,b,c]=state.groups;
+          if(!feasible(a,left,leftHeight))continue;
+          for(let tail=minimumTail;tail<ny;tail++){
+            if(!branch&&tail>0)break;
+            if(!feasible(b,right,ny-tail)||branch&&!feasible(c,right-branch,tail))continue;
+            const area=(spine*mainH+branch*tail)*.09;
+            if(!Rules.rectangle(main[floor],spine+(mainH===ny?branch:0),mainH,fp,{area,activity:false}))continue;
+            const asp=Math.max(spine,mainH)/Math.min(spine,mainH);
+            const tunnelPen=(mainH===ny&&asp>1.9?12+6*(asp-1.9):0)+Math.max(0,asp-1.8)*4;
+            keep(assignments,{groups:state.groups,tail,score:sum([left*leftHeight*.09,right*(ny-tail)*.09,(right-branch)*tail*.09].map((a,i)=>Math.abs(a-state.targets[i])/Math.max(1,a)))+deviation(main[floor],area)+tunnelPen},24);
+          }
+        }
+        for(const assignment of assignments){const [a,b,c]=assignment.groups;
+          const pa=pack(a,left,leftHeight,false,0,false,!(floor===0&&backRoom?.label===2)),pb=pack(b,right,ny-assignment.tail,floor===0),pc=branch?pack(c,right-branch,assignment.tail,false,0,false,false):{rects:[],score:0};
+          if(!pa||!pb||!pc)continue;
+          const rects=[{room:main[floor],x:left,y:0,w:spine,h:mainH},
+            ...pa.rects.map(r=>({...r,x:0})),...pb.rects.map(r=>({...r,x:left+spine})),...pc.rects.map(r=>({...r,x:left+spine+branch,y:r.y+ny-assignment.tail}))];
+          if(backRoom)rects.push({room:backRoom,x:left,y:mainH,w:spine,h:ny-mainH});
+          if(branch)rects.push({room:main[floor],x:left+spine,y:ny-assignment.tail,w:branch,h:assignment.tail});
+          const areas=new Map();for(const r of rects)areas.set(r.room.key,(areas.get(r.room.key)||0)+r.w*r.h*.09);
+          if(!Rules.groups(program.filter(r=>r.floor===floor),areas))continue;
+          const asp=Math.max(spine,mainH)/Math.min(spine,mainH);
+          const tunnelPen=(mainH===ny&&asp>1.9?12+6*(asp-1.9):0)+Math.max(0,asp-1.8)*4;
+          keep(targetPlans,{rects,score:pa.score+pb.score+pc.score+deviation(main[floor],areas.get(main[floor].key))+(backRoom?deviation(backRoom,spine*(ny-mainH)*.09):0)+tunnelPen,split:!!backRoom},4);
+        }
+      };
+      // Prefer compact front living/living-1 paired with a rear room in the central column (0% full-depth living tunnels in 300-house dataset).
+      // Keep stair/landing connectivity: either backRoom is transit (dining/multi), or mainH overlaps the stair/landing band by >= 3 cells (0.9m).
+      const minStairOverlapH=floor===0?(ny-sh+3):(ny-sh-q+3);
+      const backCandidates=others.filter(r=>r.key!=='entry'&&r.label!==3);
+      for(const backRoom of backCandidates){
+        const isTransitBack=floor===0?backRoom.label===2:backRoom.label===10;
+        const minH=Math.max(8,Math.round(ny*0.35),isTransitBack?0:minStairOverlapH);
+        const remaining=others.filter(r=>r!==backRoom);
+        for(let mainH=minH;mainH<=Math.min(ny-5,Math.round(ny*0.68));mainH++){
+          if(!Rules.rectangle(main[floor],spine,mainH,fp)||!Rules.rectangle(backRoom,spine,ny-mainH,fp))continue;
+          solve(splitPlans,remaining,mainH,backRoom);
         }
       }
-      const plans=[];
-      for(const assignment of assignments){const [a,b,c]=assignment.groups;
-        const pa=pack(a,left,leftHeight,false),pb=pack(b,right,ny-assignment.tail,floor===0),pc=branch?pack(c,right-branch,assignment.tail,false,0,false,false):{rects:[],score:0};
-        if(!pa||!pb||!pc)continue;
-        const rects=[{room:main[floor],x:left,y:0,w:spine,h:ny},
-          ...pa.rects.map(r=>({...r,x:0})),...pb.rects.map(r=>({...r,x:left+spine})),...pc.rects.map(r=>({...r,x:left+spine+branch,y:r.y+ny-assignment.tail}))];
-        if(branch)rects.push({room:main[floor],x:left+spine,y:ny-assignment.tail,w:branch,h:assignment.tail});
-        const areas=new Map();for(const r of rects)areas.set(r.room.key,(areas.get(r.room.key)||0)+r.w*r.h*.09);
-        if(!Rules.groups(program.filter(r=>r.floor===floor),areas))continue;
-        keep(plans,{rects,score:pa.score+pb.score+pc.score+deviation(main[floor],areas.get(main[floor].key))},4);
-      }
-      return plans;
+      solve(fullPlans,others,ny,null);
+      return [...splitPlans.slice(0,3),...fullPlans.slice(0,3)];
     }
-    const plans=[];
+    const splitPlans=[],fullPlans=[];
     for(const spec of specs.slice(0,48)){
       const lower=floorPlans(0,spec);if(!lower.length)continue;
       const upper=floorPlans(1,spec);if(!upper.length)continue;
-      for(const a of lower)for(const b of upper)keep(plans,{spec,floors:[a.rects,b.rects],main:main.map(r=>r.key),score:a.score+b.score},64);
+      for(const a of lower)for(const b of upper){
+        const target=(a.split||b.split)?splitPlans:fullPlans;
+        keep(target,{spec,floors:[a.rects,b.rects],main:main.map(r=>r.key),score:a.score+b.score},32);
+      }
     }
-    return plans;
+    const mixed=[];
+    for(let i=0;i<Math.max(splitPlans.length,fullPlans.length);i++){
+      if(i<splitPlans.length)mixed.push(splitPlans[i]);
+      if(i<fullPlans.length)mixed.push(fullPlans[i]);
+    }
+    return mixed;
   }
   const api={plan};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.JointPlanner=api;
 })(globalThis);

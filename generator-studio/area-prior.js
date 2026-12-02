@@ -34,14 +34,51 @@
     return Functional.apply(result,floorArea);
   }
   function balconyCounts(conditions,profile){
+    const fp=conditions.length&&conditions.width?conditions.length*conditions.width/1e6:null;
+    const bedrooms=conditions.bedrooms??3;
     return [0,1].map(f=>{
       const value=conditions[`balconies${f}`]??-1;
       if(!Number.isInteger(value)||value < -1||value>4)throw Error('每层阳台数量须为0–4，-1表示采用统计默认值');
       if(value>=0)return value;
+      if(fp!==null){
+        if(f===0)return 0;
+        if(fp<=115)return 1;
+        if(fp<=155)return bedrooms>=3?2:1;
+        return 2;
+      }
       const median=profile.balcony_statistics?.by_floor[String(f+1)]?.median_count;
       if(!Number.isFinite(median))throw Error('缺少阳台数量统计');
       return Math.min(4,Math.max(0,Math.round(median)));
     });
   }
-  const api={apply,balconyCounts};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.AreaPrior=api;
+  function planAdaptivePrograms(conditions,profile,sources={}){
+    const fp=conditions.length*conditions.width/1e6,bedrooms=conditions.bedrooms??3;
+    const tier=fp<=115?'compact':fp<=155?'standard':'large';
+    const denseCompact=tier==='compact'&&bedrooms>=3;
+    const locked=k=>sources[k]==='user_explicit'||(conditions[k]!==undefined&&conditions[k]!==-1);
+    const resolve=(base,overrides={})=>{
+      const c={...base,...overrides};
+      const b0=locked('balconies0')?c.balconies0:(overrides.balconies0??0);
+      const b1=locked('balconies1')?c.balconies1:(overrides.balconies1??(tier==='compact'?1:(tier==='standard'&&bedrooms<3?1:2)));
+      const u0=locked('utility0')?c.utility0:(overrides.utility0??(denseCompact?0:1));
+      const u1=locked('utility1')?c.utility1:(overrides.utility1??(denseCompact?1:(tier==='large'?1:0)));
+      const l1=locked('living1')?c.living1:(overrides.living1??1);
+      const m1=locked('multi1')?c.multi1:(overrides.multi1??(denseCompact&&l1===1?0:1));
+      return {...c,balconies0:b0,balconies1:b1,utility0:u0,utility1:u1,living1:l1,multi1:m1,programTier:tier};
+    };
+    const primary=resolve(conditions);
+    const variants=[];
+    if(tier==='compact'){
+      const alt=resolve(conditions,denseCompact?{utility0:1,utility1:0,living1:1,multi1:0}:{utility0:0,utility1:1,living1:1,multi1:1});
+      if(alt.utility0!==primary.utility0||alt.utility1!==primary.utility1||alt.multi1!==primary.multi1)variants.push(alt);
+    }else if(tier==='standard'){
+      const alt=resolve(conditions,{utility0:0,utility1:1,balconies1:1});
+      if(alt.utility0!==primary.utility0||alt.utility1!==primary.utility1||alt.balconies1!==primary.balconies1)variants.push(alt);
+    }else{
+      const alt=resolve(conditions,{utility0:1,utility1:0,balconies0:1,balconies1:2});
+      if(alt.utility1!==primary.utility1||alt.balconies0!==primary.balconies0)variants.push(alt);
+    }
+    return {tier,primary,variants};
+  }
+  const api={apply,balconyCounts,planAdaptivePrograms};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.AreaPrior=api;
 })(globalThis);

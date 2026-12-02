@@ -9,7 +9,7 @@
       ...floorIds.map((id,floor)=>({id,type:'floor',floor})),
       ...rooms.map(room=>({id:room.key,type:room.label===7?'stairs':'room',floor:room.floor,
         label:room.label,minimumArea:room.resourceMinArea??room.minArea,maximumArea:room.resourceMaxArea,
-        targetArea:room.targetArea,functionalRole:room.functionalRole}))];
+        targetArea:room.targetArea,functionalRole:room.functionalRole,programRole:room.programRole||'core',swappableFloor:!!room.swappableFloor}))];
     const edges=[
       ...floorIds.map(id=>({from:'house',to:id,type:'contains'})),
       ...rooms.flatMap(room=>room.floors.map(floor=>({from:floorIds[floor],to:room.key,type:room.label===7?'vertical-access':'contains'}))),
@@ -18,6 +18,11 @@
     for(const kitchen of rooms.filter(r=>r.label===3))for(const dining of rooms.filter(r=>r.label===2&&r.floor===kitchen.floor)){
       edges.push({from:kitchen.key,to:dining.key,type:'service-link'});
     }
+    for(const u of rooms.filter(r=>r.label===8)){
+      const targets=rooms.filter(r=>r.floor===u.floor&&(u.floor===0?[3,5].includes(r.label):[5,9].includes(r.label)));
+      for(const t of targets)edges.push({from:u.key,to:t.key,type:'service-link'});
+    }
+    if(rooms.some(r=>r.key==='living-1')&&rooms.some(r=>r.key==='multi'))edges.push({from:'living-1',to:'multi',type:'public-link'});
     return {nodes,edges,rooms};
   }
 
@@ -113,7 +118,30 @@
     return {summary,report,forCandidate};
   }
 
-  const api={create,fromDataset,toDataset,observed,feedback};
+  function diagnoseBottleneck(searchSummary,conditions,sources={}){
+    const searches=searchSummary?.searches||[];
+    const issues=searches.flatMap(s=>s.diagnostics?.examples?.flatMap(e=>e.issues)||[]);
+    const checks=searches.reduce((acc,s)=>{for(const [k,v] of Object.entries(s.diagnostics?.rejectionChecks||{}))acc[k]=(acc[k]||0)+v;return acc;},{});
+    const upperIssues=issues.filter(t=>/2层|living-1|multi|bedroom-2|balcony-1|upper-public/.test(t)).length;
+    const lowerIssues=issues.filter(t=>/1层|meal|kitchen|dining|entry|\butility\b/.test(t)).length;
+    const locked=k=>sources[k]==='user_explicit';
+    const patch={};const reasons=[];
+    if(upperIssues>lowerIssues){
+      if(!locked('balconies1')&&(conditions.balconies1??0)>1){patch.balconies1=1;reasons.push('2F 拥挤，自动收敛二层阳台为 1 个');}
+      else if(!locked('multi1')&&conditions.multi1===1&&conditions.living1===1){patch.multi1=0;reasons.push('2F 拥挤，将多功能室并入起居室');}
+      else if(!locked('utility1')&&conditions.utility1===1&&!locked('utility0')&&conditions.utility0===0){patch.utility1=0;patch.utility0=1;reasons.push('2F 拥挤，将家政迁移至 1F');}
+      else if(!locked('utility1')&&conditions.utility1===1){patch.utility1=0;reasons.push('2F 拥挤，精简二层独立家政');}
+    }else if(lowerIssues>upperIssues){
+      if(!locked('utility0')&&conditions.utility0===1&&!locked('utility1')&&conditions.utility0!==conditions.utility1){patch.utility0=0;patch.utility1=1;reasons.push('1F 拥挤，将家政迁移至 2F');}
+      else if(!locked('utility0')&&conditions.utility0===1){patch.utility0=0;reasons.push('1F 拥挤，精简一层独立家政');}
+    }else{
+      if(!locked('multi1')&&conditions.multi1===0){patch.multi1=1;reasons.push('自由划分余量不足，恢复二层多功能室平衡空间');}
+      else if(!locked('balconies1')&&(conditions.balconies1??0)<2){patch.balconies1=2;reasons.push('自由划分余量不足，增加二层阳台弹性填充');}
+    }
+    return Object.keys(patch).length?{patch,reason:reasons.join('；'),checks}:null;
+  }
+
+  const api={create,fromDataset,toDataset,observed,feedback,diagnoseBottleneck};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.RoomProgramGraph=api;
 })(globalThis);
 

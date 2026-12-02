@@ -1,6 +1,7 @@
 (function(root){
   'use strict';
   const LABELS=[['玄关','#f6b55c'],['客厅','#63aee6'],['餐厅','#ffd36a'],['厨房','#e88172'],['卧室','#aa9af3'],['卫生间','#69cabb'],['走道','#8294aa'],['楼梯','#e3a5c2'],['家政','#c1d780'],['阳台','#66d2dc'],['多功能室','#bb97d8']];
+  const spaceLabel=(s,floor=s?.floor)=>s?.key==='1:stair-landing'?'到达走道':((floor===1||s?.floor===1||s?.key==='living-1')&&s?.label===1)?'起居室':LABELS[s.label][0];
   const TYPES=['entryway','living_room','dining_room','kitchen','bedroom','bathroom','corridor','stairs','utility','balcony','multi_purpose'];
   const escape=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   function rects(model,floor,sid){
@@ -24,19 +25,35 @@
     }
     return segments;
   }
+  function spacePath(model,floor,sid,scale,h){
+    const segs=boundarySegments(model,floor,sid);if(!segs.length)return '';
+    const map=new Map(),key=p=>`${p[0]},${p[1]}`;
+    for(const [a,b] of segs){const k=key(a);if(!map.has(k))map.set(k,[]);map.get(k).push(b);}
+    const d=[];
+    for(const [k,nexts] of map)while(nexts.length){
+      const [sx,sy]=k.split(',').map(Number);let cur=[sx,sy],nxt=nexts.pop();
+      d.push(`M ${cur[0]*scale} ${h-cur[1]*scale}`);
+      while(nxt){
+        d.push(`L ${nxt[0]*scale} ${h-nxt[1]*scale}`);
+        if(nxt[0]===sx&&nxt[1]===sy)break;
+        const arr=map.get(key(nxt));cur=nxt;nxt=arr?.length?arr.pop():null;
+      }
+      d.push('Z');
+    }
+    return d.join(' ');
+  }
   function plan(model,floor,showOrganization=false){
     const scale=480/Math.max(model.nx,model.ny),w=model.nx*scale,h=model.ny*scale;
     let markup=`<svg class="plan-svg" viewBox="-45 -45 ${w+90} ${h+100}" role="img" aria-label="${floor+1}层平面"><defs><pattern id="grid-${floor}" width="${scale}" height="${scale}" patternUnits="userSpaceOnUse"><path d="M ${scale} 0 L 0 0 0 ${scale}" fill="none" stroke="#fff" stroke-opacity=".17" stroke-width=".6"/></pattern></defs><rect width="${w}" height="${h}" fill="#eeeae2"/>`;
     for(const s of model.spaces){
-      const pieces=rects(model,floor,s.id);if(!pieces.length)continue;
-      const color=LABELS[s.label][1];
-      for(const r of pieces)markup+=`<rect x="${r.x*scale}" y="${h-(r.y+r.h)*scale}" width="${r.w*scale}" height="${r.h*scale}" data-space-id="${s.id}" data-floor="${floor}" fill="${color}" stroke="none"><title>${escape(LABELS[s.label][0])} · ${escape(s.key)}</title></rect>`;
-      markup+=`<path class="space-outline" d="${boundarySegments(model,floor,s.id).map(([a,b])=>`M ${a[0]*scale} ${h-a[1]*scale} L ${b[0]*scale} ${h-b[1]*scale}`).join(' ')}" fill="none" stroke="white" stroke-width=".6" pointer-events="none"/>`;
+      const d=spacePath(model,floor,s.id,scale,h);if(!d)continue;
+      const color=LABELS[s.label][1],labelText=spaceLabel(s,floor);
+      markup+=`<path class="space-outline" d="${d}" data-space-id="${s.id}" data-floor="${floor}" fill="${color}" fill-rule="evenodd" stroke="white" stroke-width=".8"><title>${escape(labelText)} · ${escape(s.key)}</title></path>`;
       const cells=[];model.floorSpaces[floor].forEach((id,i)=>{if(id===s.id)cells.push(i)});
       const cx=cells.reduce((a,i)=>a+i%model.nx+.5,0)/cells.length,cy=cells.reduce((a,i)=>a+Math.floor(i/model.nx)+.5,0)/cells.length;
       const anchor=cells.reduce((best,i)=>{const d=(i%model.nx+.5-cx)**2+(Math.floor(i/model.nx)+.5-cy)**2;return d<best.d?{i,d}:best},{i:cells[0],d:Infinity}).i;
       const ax=(anchor%model.nx+.5)*scale,ay=h-(Math.floor(anchor/model.nx)+.5)*scale;
-      markup+=`<text x="${ax}" y="${ay-5}" data-space-id="${s.id}" data-floor="${floor}" text-anchor="middle" font-size="28" fill="#182836">${escape(s.key==='1:stair-landing'?'到达走道':LABELS[s.label][0])}<tspan x="${ax}" dy="28" font-size="22">${(cells.length*.09).toFixed(1)}㎡</tspan></text>`;
+      markup+=`<text x="${ax}" y="${ay-5}" data-space-id="${s.id}" data-floor="${floor}" text-anchor="middle" font-size="28" fill="#182836">${escape(labelText)}<tspan x="${ax}" dy="28" font-size="22">${(cells.length*.09).toFixed(1)}㎡</tspan></text>`;
     }
     if(showOrganization&&model.organization){
       for(const a of model.organization.activities.filter(a=>a.floor===floor))markup+=`<rect class="activity-envelope" x="${a.x*scale}" y="${h-(a.y+a.h)*scale}" width="${a.w*scale}" height="${a.h*scale}" fill="#ffffff55" stroke="#28543c" stroke-width="1.5" stroke-dasharray="3 2"><title>受保护活动区 ${a.area.toFixed(1)}㎡；简化活动范围，不是真实家具</title></rect>`;
@@ -57,7 +74,7 @@
       for(const space of present){
         let x=0,y=0,count=0;
         map.forEach((id,i)=>{if(id===space.id){x+=i%model.nx+.5;y+=Math.floor(i/model.nx)+.5;count++;}});
-        const label=space.key==='1:stair-landing'?'到达走道':LABELS[space.label][0];
+        const label=spaceLabel(space);
         const ax=64+x/count/model.nx*432,ay=offset+64+(1-y/count/model.ny)*(height-120);
         nodes.push({...space,floor,labelText:label,x:ax,y:ay,ax,ay,halfWidth:Math.max(38,label.length*10),backbone:publicLabels.has(space.label)});
       }
@@ -146,7 +163,7 @@
         const xs=cells.map(i=>i%model.nx),ys=cells.map(i=>Math.floor(i/model.nx));
         const boundingArea=(Math.max(...xs)-Math.min(...xs)+1)*(Math.max(...ys)-Math.min(...ys)+1)*.09;
         const validation=model.programValidation?.reports?.find(r=>r.key===space.key&&r.floor===floor);
-        shapeReports.push({floor:floor+1,spaceId:space.id,key:space.key,label:LABELS[space.label][0],area:cells.length*.09,rectangleCount:rects(model,floor,space.id).length,componentCount:componentAreas.length,componentAreas,boundingBoxFill:cells.length*.09/boundingArea,shape:validation?.shape,shapeMetrics:validation?.shapeMetrics,minimumWidth:validation?.width,maxArea:validation?.maxArea});
+        shapeReports.push({floor:floor+1,spaceId:space.id,key:space.key,label:spaceLabel(space),area:cells.length*.09,rectangleCount:rects(model,floor,space.id).length,componentCount:componentAreas.length,componentAreas,boundingBoxFill:cells.length*.09/boundingArea,shape:validation?.shape,shapeMetrics:validation?.shapeMetrics,minimumWidth:validation?.width,maxArea:validation?.maxArea});
       }
       const g=model.generation?.geometry;
       const staircase=g?{revision:model.generation.stairRevision,dimensionsMm:[g.stairW*300,g.stairH*300],area:g.stairW*g.stairH*.09,positionMm:[g.stairX*300,g.stairY*300],positionClass:g.stairPlacement,entryAnchorMm:[g.entryX*300,(g.entryY||0)*300],actualRelation:model.anchorValidation?.relation,evidence:g.stairEvidence}:undefined;
@@ -257,6 +274,6 @@
       scene.clear();renderer.dispose();
     }};
   }
-  const api={LABELS,TYPES,escape,rects,boundarySegments,plan,topology,geometry,reviewBundle,volume};
+  const api={LABELS,spaceLabel,TYPES,escape,rects,boundarySegments,plan,topology,geometry,reviewBundle,volume};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.SpatialRender=api;
 })(globalThis);

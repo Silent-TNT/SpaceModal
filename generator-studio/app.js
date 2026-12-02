@@ -3,10 +3,10 @@ const $=id=>document.getElementById(id),esc=SpatialRender.escape;
 const LOCAL_ENDPOINT=location.origin+'/api/generator/parse';
 const DEFAULT_ENDPOINT=location.origin==='http://127.0.0.1:8080'?LOCAL_ENDPOINT:(window.SpaceModalParser?.endpoint||'https://spacemodal-parser.silent-tnt.chatgpt.site/parse');
 const ANCHOR_MODES={near:'入门近梯',hall:'侧向错位',public:'前后分离'};
-const searchModeLabel=mode=>ANCHOR_MODES[mode]||(mode?.startsWith('learned-')?'学习模式 '+mode.slice(8):'搜索模式');
+const searchModeLabel=mode=>ANCHOR_MODES[mode]||(mode?.startsWith('skeleton-')?'原型骨架 '+mode.slice(9):mode?.startsWith('learned-')?'学习模式 '+mode.slice(8):'搜索模式');
 const anchorLabel=m=>m.generation?.geometry?.stairEvidence?.title||({direct:'入门近梯',offset:'侧向错位',separated:'前后分离'})[m.anchorValidation?.relation]||ANCHOR_MODES[m.anchorValidation?.mode]||'原布局';
-const state=window.GeneratorState={conditions:{...Conditions.DEFAULTS},sources:Object.fromEntries(Object.keys(Conditions.DEFAULTS).map(k=>[k,'demo_default'])),result:null,models:[],busy:false,worker:null,abort:null,volume:null,selected:null,view:'all',mode:'remote',layoutRoute:'topology-cvae',endpoint:DEFAULT_ENDPOINT};
-try{const preferences=JSON.parse(localStorage.getItem('spacemodal-generator-preferences')||'null');if(preferences){state.mode=preferences.mode==='local'?'local':'remote';state.layoutRoute=['cva','topology-cvae','skeleton-cvae'].includes(preferences.layoutRoute)?preferences.layoutRoute:'topology-cvae';state.endpoint=preferences.endpoint||DEFAULT_ENDPOINT;state.conditions.budget=Conditions.validate({budget:preferences.budget}).budget;}}catch{}
+const state=window.GeneratorState={conditions:{...Conditions.DEFAULTS},sources:Object.fromEntries(Object.keys(Conditions.DEFAULTS).map(k=>[k,'demo_default'])),result:null,models:[],busy:false,worker:null,abort:null,volume:null,selected:null,view:'all',mode:'remote',layoutRoute:'skeleton-cvae',endpoint:DEFAULT_ENDPOINT};
+try{const preferences=JSON.parse(localStorage.getItem('spacemodal-generator-preferences')||'null');if(preferences){state.mode=preferences.mode==='local'?'local':'remote';state.layoutRoute=preferences.layoutRoute==='cva'?'cva':'skeleton-cvae';state.endpoint=preferences.endpoint||DEFAULT_ENDPOINT;state.conditions.budget=Conditions.validate({budget:preferences.budget}).budget;}}catch{}
 if(location.origin==='http://127.0.0.1:8080'&&state.endpoint==='https://spacemodal-parser.silent-tnt.chatgpt.site/parse')state.endpoint=LOCAL_ENDPOINT;
 const parserRevision=window.SpaceModalParser?.revision||'defense-1';
 try{
@@ -38,8 +38,8 @@ function showCard(parsed,mode){
   const next={...state.conditions,...parsed.patch};next.utilityRole0??='service';next.utilityRole1??='laundry';const source={utilityRole0:'demo_default',utilityRole1:'demo_default',...state.sources};Object.keys(parsed.patch).forEach(k=>source[k]='user_explicit');delete next.anchorMode;delete source.anchorMode;
   const el=message(mode==='remote'?'大模型已整理需求。确认下面的条件后，开始生成。':'本地规则已整理需求（未调用大模型）。确认条件后，开始生成。');
   const card=document.createElement('div');card.className='condition-card';
-  const labels={length:'生成长度 / mm',width:'生成宽度 / mm',bedrooms:'卧室总数',bedrooms0:'一层卧室数',living1:'二层客厅',utility1:'二层家政用房',utilityRole0:'一层家政用途',utilityRole1:'二层家政用途',bathrooms:'卫生间总数',balconies0:'一层阳台（-1采用统计）',balconies1:'二层阳台（-1采用统计）',seed:'随机种子'};
-  card.innerHTML='<h3>本次生成条件</h3><div class="condition-fields">'+Object.entries(labels).map(([k,label])=>`<label>${label}`+(['utilityRole0','utilityRole1'].includes(k)?`<select name="${k}">${[['service','综合服务（联系厨房或卫生间）'],['laundry','洗衣家政（联系湿区与阳台）'],['entry-storage','入户收纳（允许靠玄关）']].filter(([value])=>k!=='utilityRole1'||value!=='entry-storage').map(([value,title])=>`<option value="${value}" ${next[k]===value?'selected':''}>${title}</option>`).join('')}</select>`:['living1','utility1'].includes(k)?`<select name="${k}"><option value="1" ${next[k]===1?'selected':''}>设置</option><option value="0" ${next[k]===0?'selected':''}>不设</option></select>`:`<input name="${k}" type="number" value="${next[k]}" step="${['length','width'].includes(k)?300:1}">`)+'</label>').join('')+'</div><p class="muted">固定两层，每层 3 m。一层卧室数可设0至卧室总数，二层采用剩余数量；二层客厅、家政用房可选择设置或不设。一层保留客厅、餐厨与家政，二层保留多功能室。家政可选综合服务、洗衣或入户收纳；综合服务和洗衣模式避免仅从玄关进入。阳台可按层设置0–4个，-1采用训练集统计；卫生间按清单分配。</p>';
+  const labels={length:'生成长度 / mm',width:'生成宽度 / mm',bedrooms:'卧室总数',bedrooms0:'一层卧室数',living1:'二层起居室',utility0:'一层家政用房',utility1:'二层家政用房',multi1:'二层多功能室',utilityRole0:'一层家政用途',utilityRole1:'二层家政用途',bathrooms:'卫生间总数',balconies0:'一层阳台（-1采用自适应）',balconies1:'二层阳台（-1采用自适应）',seed:'随机种子'};
+  card.innerHTML='<h3>本次生成条件</h3><div class="condition-fields">'+Object.entries(labels).map(([k,label])=>`<label>${label}`+(['utilityRole0','utilityRole1'].includes(k)?`<select name="${k}">${[['service','综合服务（联系厨房或卫生间）'],['laundry','洗衣家政（联系湿区与阳台）'],['entry-storage','入户收纳（允许靠玄关）']].filter(([value])=>k!=='utilityRole1'||value!=='entry-storage').map(([value,title])=>`<option value="${value}" ${next[k]===value?'selected':''}>${title}</option>`).join('')}</select>`:['living1','utility0','utility1','multi1'].includes(k)?`<select name="${k}"><option value="-1" ${(next[k]??-1)===-1?'selected':''}>自动（按面积与反馈联动）</option><option value="1" ${next[k]===1?'selected':''}>设置</option><option value="0" ${next[k]===0?'selected':''}>不设</option></select>`:`<input name="${k}" type="number" value="${next[k]}" step="${['length','width'].includes(k)?300:1}">`)+'</label>').join('')+'</div><p class="muted">固定两层，每层 3 m。一层卧室数可设0至卧室总数，二层采用剩余数量；家政、二层起居室、多功能室与阳台默认按单层面积与生成反馈自动联动配置，也可手动锁定。一层保留客厅、餐厨，家政可选综合服务、洗衣或入户收纳。阳台可按层设置0–4个，-1按规模自适应；卫生间按清单分配。</p>';
   if(parsed.unsupported.length){const warning=document.createElement('p');warning.className='warning';warning.textContent='尚未支持：'+parsed.unsupported.join('；')+'。以下生成只采用卡片中的条件。';card.append(warning);}
   const note=document.createElement('p');note.className='muted';note.textContent='比较入门近梯、侧向错位和前后分离，生成后按整体质量选方案。保护客厅、餐厅和多功能室的活动区，公共通路无法合理接通时再比较必要短走道。阳台连接对象按贴邻统计与实际可达性选择。面积偏好来自训练集统计。入口位于图面下侧；卧室短边≥2.4米、长宽比≤1.8，经公共区域进入。';card.append(note);
   const details=document.createElement('details');details.innerHTML='<summary>查看结构化数据与条件来源</summary>';const pre=document.createElement('pre');pre.textContent=JSON.stringify({conditions:next,sources:source,unsupported:parsed.unsupported},null,2);details.append(pre);card.append(details);
@@ -72,7 +72,7 @@ async function send(text){
 function generate(conditions,sources){
   if(state.busy)return;state.conditions={...conditions};state.sources={...sources};setBusy(true);status('正在启动浏览器生成');
   state.generationPhase='正在启动浏览器生成';state.receivedPreview=false;
-  const worker=new Worker('worker.js?v=spatial-training-v1');state.worker=worker;
+  const worker=new Worker('worker.js?v=adaptive-program-v1');state.worker=worker;
   message('开始生成：首个合格方案会立即显示，随后继续优化并补充可比较的方案。');
   let timeout;
   const watchProgress=()=>{clearTimeout(timeout);timeout=setTimeout(()=>{if(state.worker===worker){worker.terminate();state.worker=null;setBusy(false);retainPreview('计算超时');message(state.receivedPreview?'后续计算连续三分钟没有报告进度，已停止；已生成方案已保留。':'计算连续三分钟没有报告进度，已停止。可以减少搜索预算或调整需求。','error');}},180000);};
@@ -92,7 +92,7 @@ function generate(conditions,sources){
   };
   worker.onerror=()=>{if(state.worker!==worker)return;clearTimeout(timeout);worker.terminate();state.worker=null;setBusy(false);message(state.receivedPreview?'后续生成失败，已保留通过检查的方案。':'浏览器生成程序运行失败，请刷新重试。','error');retainPreview('生成失败');};
   const layoutExperiment=new URLSearchParams(location.search).get('layout')||state.layoutRoute||null;
-  worker.postMessage({...conditions,layoutExperiment});
+  worker.postMessage({...conditions,sources,layoutExperiment});
 }
 function saveGeneratedResult(){try{localStorage.setItem('spacemodal-generator-last',JSON.stringify(state.result));}catch{message('结果已生成，但浏览器存储空间不足。请下载保存。');}}
 function modelKey(model){return model?`${model.seed}:${model.anchorValidation.mode}:${model.generation.selectedCandidate}`:null;}
@@ -146,7 +146,7 @@ function selectSpace(id,floor){
   document.querySelectorAll('#plans [data-space-id],#topology [data-space-id]').forEach(e=>e.classList.toggle('space-selected',Number(e.dataset.spaceId)===id&&Number(e.dataset.floor)===floor));
   document.querySelectorAll('.topology-edge').forEach(e=>e.classList.toggle('edge-selected',e.dataset.a===`${floor}:${id}`||e.dataset.b===`${floor}:${id}`));$('topology').classList.add('has-selection');
   const related=new Set();document.querySelectorAll('.topology-edge.edge-selected').forEach(e=>{related.add(e.dataset.a);related.add(e.dataset.b);});document.querySelectorAll('.topology-node').forEach(e=>e.classList.toggle('node-related',related.has(`${e.dataset.floor}:${e.dataset.spaceId}`)));
-  const area=Array.from(activeModel().floorSpaces[floor]).filter(value=>value===id).length*.09;$('selection-info').hidden=false;$('selection-info').textContent=`${floor+1}F · ${SpatialRender.LABELS[space.label][0]} · ${area.toFixed(1)} ㎡`;
+  const area=Array.from(activeModel().floorSpaces[floor]).filter(value=>value===id).length*.09;$('selection-info').hidden=false;$('selection-info').textContent=`${floor+1}F · ${(SpatialRender.spaceLabel?SpatialRender.spaceLabel(space,floor):SpatialRender.LABELS[space.label][0])} · ${area.toFixed(1)} ㎡`;
 }
 function installDrawingNavigation(){
   for(const svg of document.querySelectorAll('#plans svg,#topology svg')){
@@ -215,7 +215,7 @@ function presentSearchSummary(summary,model=null){
  if(!summary)return;$('search-info').hidden=false;
  const labels={partition:'候选未通过生成或后续检查',fill:'余地与连通',dimensions:'面积、宽度与形状',activity:'活动区及公共通路',access:'有效出入口及到达',anchors:'玄关与楼梯关系'};
  const repairs=(model?.generation.routingEvidence||[]).flatMap(f=>f.repairs||[]);
- const readable=issue=>issue.replace(/upper-public/g,'客厅与多功能室合计').replace(/meal/g,'餐厨合计').replace(/bedroom-(\d+)/g,'卧室$1').replace(/bathroom-(\d+)/g,'卫生间$1').replace(/\b(entry|living|dining|multi|utility|kitchen)\b/g,key=>({entry:'玄关',living:'客厅',dining:'餐厅',multi:'多功能室',utility:'家政',kitchen:'厨房'})[key]);
+ const readable=issue=>issue.replace(/upper-public/g,'起居室与多功能室合计').replace(/meal/g,'餐厨合计').replace(/bedroom-(\d+)/g,'卧室$1').replace(/bathroom-(\d+)/g,'卫生间$1').replace(/living-1/g,'起居室').replace(/\b(entry|living|dining|multi|utility|kitchen)\b/g,key=>({entry:'玄关',living:'客厅',dining:'餐厅',multi:'多功能室',utility:'家政',kitchen:'厨房'})[key]);
  const selectedNote=s=>s.selectedCount===undefined?'':`选入 ${s.selectedCount} 个。${s.selectionNote==='outside-comparable-quality'?'通过基本检查，但整体评分未进入可比质量范围。':s.selectionNote==='duplicate-access-structure-or-portfolio-limit'?'与已选方案组织重复或超过展示数量。':''}`;
  $('search-info-content').innerHTML=(model?'':'<p>本次未找到合格方案；以下记录本次搜索失败原因。</p>')+'<p>先检查活动区与有效通行，再比较面积、路程及交通占用；只展示质量接近且关系不同的方案，不强行补足四个。</p>'+summary.searches.map(s=>`<p>${esc(searchModeLabel(s.mode))}：${s.budget} 个候选，${s.validCandidateCount} 个通过。${selectedNote(s)}${s.diagnostics?Object.entries(s.diagnostics.rejectionChecks).filter(([k,n])=>n&&labels[k]).map(([k,n])=>esc(labels[k])+': '+n+' 次').join('；'):''}${s.diagnostics?.examples?.length?'。例如：'+[...new Set(s.diagnostics.examples.slice(0,2).flatMap(e=>e.issues))].map(issue=>esc(readable(issue))).join('；'):''}</p>`).join('')+repairs.map(r=>`<p>补路 ${r.addedArea.toFixed(1)}㎡：${esc(r.reason.includes('protected-activity')?'保留活动区后公共通路受阻，通过房间边界调整接通':'公共网络未能接通')}；服务 ${esc(r.target)}${r.fromRoom?'；调整 '+esc(r.fromRoom)+' 边界':''}。</p>`).join('')+'<p>失败计数包含局部调整检查，不能相加当作被淘汰的候选数。活动区及通路是可调整的几何近似，尚未模拟真实家具、门扇及楼梯踏步。</p>';
 }
